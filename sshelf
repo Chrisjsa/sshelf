@@ -308,7 +308,8 @@ connect_ssh() {
 run_entry() {   # run_entry INDEX [ask]: "ask" confirms entries that are not accesses
     local i=$1
     if [[ ${2:-} == ask && ${types[i]} != "$ACCESS_TYPE" ]]; then
-        confirm "Run ${labels[i]}?" n || exit 0
+        printf '\n' >&2
+        confirm "  Run ${labels[i]}?" n || exit 0
     fi
     case ${kinds[i]} in
         script)
@@ -321,38 +322,60 @@ run_entry() {   # run_entry INDEX [ask]: "ask" confirms entries that are not acc
     esac
 }
 
-# Menu lines for the entries in view: "label" plus its summary, if any.
+# Name of entry I as shown in a list of one type: the host for SSH entries,
+# the label without its "type/" prefix for scripts.
+short_label() {   # short_label INDEX
+    local i=$1
+    if [[ ${kinds[i]} == ssh ]]; then
+        printf '%s' "${targets[i]}"
+    elif [[ ${labels[i]} == "${types[i]}/"* ]]; then
+        printf '%s' "${labels[i]#"${types[i]}/"}"
+    else
+        printf '%s' "${labels[i]}"
+    fi
+}
+
+# Menu lines for the entries in view: name plus its summary, if any.
+# When every entry has the same type, names drop the redundant group prefix.
 entry_lines() {
-    local i width=0
-    for i in "${view[@]}"; do (( ${#labels[i]} > width )) && width=${#labels[i]}; done
+    local i width=0 one_type=1 name
+    local -a names=()
+    for i in "${view[@]}"; do [[ ${types[i]} == "${types[view[0]]}" ]] || one_type=0; done
     for i in "${view[@]}"; do
-        if [[ -n ${summaries[i]} ]]; then
-            printf '%-*s  %s\n' "$width" "${labels[i]}" "${summaries[i]}"
+        if (( one_type )); then name=$(short_label "$i"); else name=${labels[i]}; fi
+        names+=("$name")
+        (( ${#name} > width )) && width=${#name}
+    done
+    for i in "${!view[@]}"; do
+        if [[ -n ${summaries[view[i]]} ]]; then
+            printf '%-*s   %s\n' "$width" "${names[i]}" "${summaries[view[i]]}"
         else
-            printf '%s\n' "${labels[i]}"
+            printf '%s\n' "${names[i]}"
         fi
     done
 }
 
-# pick_fzf PROMPT LINE... -> picked = 0-based position; returns 1 on Esc
+# pick_fzf TITLE LINE... -> picked = 0-based position; returns 1 on Esc
 pick_fzf() {
-    local prompt=$1 choice; shift
+    local title=$1 choice; shift
     choice=$(for i in $(seq 1 $#); do printf '%s\t%s\n' "$((i - 1))" "${!i}"; done |
-             fzf --delimiter=$'\t' --with-nth=2 --height=40% --reverse \
-                 --prompt="$prompt> ") || return 1
+             fzf --delimiter=$'\t' --with-nth=2 --height=50% --reverse \
+                 --border=rounded --border-label=" $title " --prompt='> ') || return 1
     picked=${choice%%$'\t'*}
 }
 
-# pick_numbered BACK PROMPT LINE... -> picked = 0-based position; returns 1 on "b"
+# pick_numbered BACK TITLE LINE... -> picked = 0-based position; returns 1 on "b"
 pick_numbered() {
-    local back=$1 prompt=$2 n width i reply hint="q to quit"; shift 2
+    local back=$1 title=$2 n width i reply hint="q quit"; shift 2
     n=$#; width=${#n}
-    (( back )) && hint="b to go back, q to quit"
+    (( back )) && hint="b back, q quit"
+    printf '\n  %s\n\n' "$title" >&2
     for (( i = 1; i <= n; i++ )); do
-        printf '%*d) %s\n' "$width" "$i" "${!i}" >&2
+        printf '   %*d)  %s\n' "$width" "$i" "${!i}" >&2
     done
+    printf '\n' >&2
     while true; do
-        printf '%s [1-%d] or %s: ' "$prompt" "$n" "$hint" >&2
+        printf '  Choose 1-%d (%s): ' "$n" "$hint" >&2
         IFS= read -r reply || { printf '\n' >&2; exit 0; }
         reply=$(trim "$reply")
         case $reply in
@@ -394,6 +417,9 @@ view_types() {
     for t in "${type_names[@]}"; do type_counts+=("${count[$t]}"); done
 }
 
+plural() { if (( $1 == 1 )); then printf '1 %s' "$2"; else printf '%d %s' "$1" "$3"; fi; }
+type_title() { printf '%s  ·  %s' "$1" "$(plural "$2" entry entries)"; }
+
 # The interactive menu over view: type first (when grouped and there are
 # several types), then the entry. Sets picked to an entry index.
 run_menu() {
@@ -402,22 +428,30 @@ run_menu() {
     view_types
     if (( ! grouped )) || (( ${#type_names[@]} < 2 )); then
         mapfile -t lines < <(entry_lines)
-        pick 0 Select "${lines[@]}"
+        if (( ${#type_names[@]} == 1 )); then
+            pick 0 "$(type_title "${type_names[0]}" "${#view[@]}")" "${lines[@]}"
+        else
+            pick 0 "Choose an entry" "${lines[@]}"
+        fi
         picked=${view[picked]}
         return
     fi
     while true; do
         view=("${all[@]}")
         lines=()
-        for i in "${!type_names[@]}"; do lines+=("${type_names[i]} (${type_counts[i]})"); done
-        pick 0 Type "${lines[@]}"
+        local w=0
+        for t in "${type_names[@]}"; do (( ${#t} > w )) && w=${#t}; done
+        for i in "${!type_names[@]}"; do
+            lines+=("$(printf '%-*s   %s' "$w" "${type_names[i]}" "$(plural "${type_counts[i]}" entry entries)")")
+        done
+        pick 0 "Choose a type" "${lines[@]}"
         t=${type_names[picked]}
         chosen=()
         for i in "${all[@]}"; do [[ ${types[i]} == "$t" ]] && chosen+=("$i"); done
         view=("${chosen[@]}")
         mapfile -t lines < <(entry_lines)
         back=1
-        if pick "$back" "$t" "${lines[@]}"; then
+        if pick "$back" "$(type_title "$t" "${#view[@]}")" "${lines[@]}"; then
             picked=${view[picked]}
             return
         fi

@@ -58,8 +58,8 @@ ssh/lab-01" ]
     cp "$MENU" "$HOME/scripts/sshelf"
     run bash -c "printf 'q\n' | '$HOME/scripts/sshelf' -n"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"1) backup"* ]]
-    [[ "$output" == *"6) ssh/lab-01"* ]]
+    [[ "$output" == *"1)  backup"* ]]
+    [[ "$output" == *"6)  ssh/lab-01"* ]]
     [[ "$output" != *"menu"* ]]
 }
 
@@ -778,13 +778,15 @@ CFG
 @test "the menu asks for the type first: access, then folders, with counts" {
     run bash -c "printf 'q\n' | '$MENU' -n"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"1) access (3)"*"2) prod (1)"*"3) qa (1)"*"4) tasks (1)"* ]]
+    [[ "$output" == *"Choose a type"* ]]
+    [[ "$output" == *"1)  access   3 entries"*"2)  prod     1 entry"*"3)  qa       1 entry"*"4)  tasks    1 entry"* ]]
     [[ "$output" != *"ssh/bastion"* ]]
 }
 
 @test "picking a type lists its entries; an access connects without asking" {
     run bash -c "printf '1\n3\n' | '$MENU' -n"
-    [[ "$output" == *"1) ssh/bastion"* ]]
+    [[ "$output" == *"access  ·  3 entries"* ]]
+    [[ "$output" == *"1)  bastion"* ]]
     [[ "$output" == *"ssh -- lab-01"* ]]
     [[ "$output" != *"Run "* ]]
 }
@@ -800,14 +802,14 @@ CFG
 
 @test "b goes back to the types" {
     run bash -c "printf '1\nb\n4\n1\ny\n' | '$MENU' -n"
-    [[ "$output" == *"b to go back"* ]]
+    [[ "$output" == *"(b back, q quit)"* ]]
     [[ "$output" == *"ran backup"* ]]
 }
 
 @test "a header sets the type and a summary shown in the menu" {
     printf '#!/bin/bash\n# type: Access\n# summary: Tunnel to the QA database\necho tunnel\n' > "$HOME/scripts/qa/db-tunnel.sh"
     run bash -c "printf '1\nq\n' | '$MENU' -n"
-    [[ "$output" == *"1) access (4)"* ]]
+    [[ "$output" == *"1)  access   4 entries"* ]]
     [[ "$output" =~ qa/db-tunnel\ +Tunnel\ to\ the\ QA\ database ]]
     run bash -c "printf '1\n1\n' | '$MENU' -n"
     [[ "$output" == *"tunnel"* ]]
@@ -831,7 +833,8 @@ ssh/lab-01" ]
     [[ "$output" != *"(1)"* ]]
     rm -rf "$HOME/scripts"
     run bash -c "printf '1\n' | '$MENU' -n"
-    [[ "$output" == *"1) ssh/bastion"* ]]
+    [[ "$output" == *"access  ·  3 entries"* ]]
+    [[ "$output" == *"1)  bastion"* ]]
     [[ "$output" == *"ssh -- bastion"* ]]
     run "$MENU" lab-01
     [ "$output" = "ssh -- lab-01" ]
@@ -840,9 +843,9 @@ ssh/lab-01" ]
 @test "MENU=flat keeps one list; a bad MENU value warns and falls back" {
     flat_menu
     run bash -c "printf 'q\n' | '$MENU' -n"
-    [[ "$output" == *"1) backup"* ]]
+    [[ "$output" == *"1)  backup"* ]]
     printf 'MENU=tree\n' > "$XDG_CONFIG_HOME/sshelf/config"
     run bash -c "printf 'q\n' | '$MENU' -n"
     [[ "$output" == *"MENU must be grouped or flat"* ]]
-    [[ "$output" == *"access (3)"* ]]
+    [[ "$output" == *"access   3 entries"* ]]
 }

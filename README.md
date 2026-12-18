@@ -113,15 +113,24 @@ Host lab-01
 
 ```console
 $ sshelf -n
-1) access (2)
-2) prod (2)
-3) qa (1)
-4) tasks (1)
-Type [1-4] or q to quit: 2
-1) prod/db-tunnel  Tunnel to the production database
-2) prod/web
-prod [1-2] or b to go back, q to quit: 2
-Run prod/web? [y/N] y
+
+  Choose a type
+
+   1)  access   2 entries
+   2)  prod     2 entries
+   3)  qa       1 entry
+   4)  tasks    1 entry
+
+  Choose 1-4 (q quit): 2
+
+  prod  ·  2 entries
+
+   1)  db-tunnel   Tunnel to the production database
+   2)  web
+
+  Choose 1-2 (b back, q quit): 2
+
+  Run prod/web? [y/N] y
 
 $ sshelf -t access     # straight to the SSH hosts
 $ sshelf prod          # a filter skips the type step: one list of matches
