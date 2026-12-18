@@ -8,6 +8,7 @@ setup() {
     export HOME="$BATS_TEST_TMPDIR/home"
     export XDG_CONFIG_HOME="$HOME/.config"
     unset SSHELF_DIR SSHELF_CONFIG SSHELF_NO_FZF
+    export SSHELF_ETC_HOSTS="$HOME/etc-hosts"   # never the real /etc/hosts
     mkdir -p "$HOME/scripts/prod" "$HOME/scripts/qa" "$HOME/scripts/.hidden" \
              "$HOME/.ssh" "$HOME/bin"
 
@@ -577,4 +578,96 @@ CFG
 @test "old environment variable names still work" {
     SCRIPT_SELECTOR_DIR="$HOME/scripts/qa" run "$MENU" -l
     [ "${lines[0]}" = "api" ]
+}
+
+# --- etc-hosts -------------------------------------------------------------
+
+etc_setup() {
+    printf '127.0.0.1\tlocalhost\n127.0.1.1\tmybox\n\n# IPv6\n::1\tip6-localhost ip6-loopback\n' > "$SSHELF_ETC_HOSTS"
+    cp "$SSHELF_ETC_HOSTS" "$BATS_TEST_TMPDIR/etc-hosts.orig"
+}
+
+@test "etc-hosts add writes a marked block and keeps the rest of the file" {
+    etc_setup
+    run bash -c "printf 'y\n' | '$MENU' etc-hosts add qa-shop.internal 192.0.2.50"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"+192.0.2.50"*"qa-shop.internal"* ]]
+    head -5 "$SSHELF_ETC_HOSTS" | cmp - "$BATS_TEST_TMPDIR/etc-hosts.orig"
+    grep -q '^# BEGIN sshelf' "$SSHELF_ETC_HOSTS"
+    grep -qP '^192\.0\.2\.50\tqa-shop\.internal$' "$SSHELF_ETC_HOSTS"
+    grep -qx '# END sshelf' "$SSHELF_ETC_HOSTS"
+    ls "$SSHELF_ETC_HOSTS".sshelf-bak-* >/dev/null
+
+    run "$MENU" etc-hosts list
+    [[ "$output" == "192.0.2.50"*"qa-shop.internal" ]]
+}
+
+@test "etc-hosts add again is a no-op; a new IP asks and replaces" {
+    etc_setup
+    printf 'y\n' | "$MENU" etc-hosts add qa-shop.internal 192.0.2.50 2>/dev/null
+    run "$MENU" etc-hosts add qa-shop.internal 192.0.2.50
+    [[ "$output" == *"already points to 192.0.2.50"* ]]
+    run bash -c "printf 'y\ny\n' | '$MENU' etc-hosts add qa-shop.internal 192.0.2.51"
+    [ "$status" -eq 0 ]
+    [ "$(grep -c qa-shop.internal "$SSHELF_ETC_HOSTS")" = "1" ]
+    grep -q '192.0.2.51' "$SSHELF_ETC_HOSTS"
+}
+
+@test "etc-hosts never touches names defined outside its block" {
+    etc_setup
+    run "$MENU" etc-hosts add mybox 192.0.2.9
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"outside the sshelf block"* ]]
+    cmp "$SSHELF_ETC_HOSTS" "$BATS_TEST_TMPDIR/etc-hosts.orig"
+}
+
+@test "etc-hosts validates the IP and the name, and warns about .local" {
+    etc_setup
+    run "$MENU" etc-hosts add good.internal 192.0.2.300
+    [[ "$output" == *"not an IP address"* ]]
+    run "$MENU" etc-hosts add 'bad name' 192.0.2.1
+    [[ "$output" == *"invalid name"* ]]
+    run bash -c "printf 'n\n' | '$MENU' etc-hosts add box.local 192.0.2.1"
+    [[ "$output" == *"mDNS"* ]]
+    [ "$status" -eq 1 ]
+    cmp "$SSHELF_ETC_HOSTS" "$BATS_TEST_TMPDIR/etc-hosts.orig"
+}
+
+@test "etc-hosts add takes the IP from the ssh host of the same base name" {
+    etc_setup
+    run bash -c "printf 'y\n' | '$MENU' etc-hosts add lab-01.internal"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Using the IP of ssh host lab-01: 192.0.2.10"* ]]
+    grep -q 'lab-01.internal' "$SSHELF_ETC_HOSTS"
+}
+
+@test "etc-hosts remove deletes the name and the empty block, restoring the file" {
+    etc_setup
+    printf 'y\n' | "$MENU" etc-hosts add qa-shop.internal 192.0.2.50 2>/dev/null
+    run bash -c "printf 'y\n' | '$MENU' etc-hosts remove qa-shop.internal"
+    [ "$status" -eq 0 ]
+    cmp "$SSHELF_ETC_HOSTS" "$BATS_TEST_TMPDIR/etc-hosts.orig"
+}
+
+@test "cancelling leaves the hosts file untouched" {
+    etc_setup
+    run bash -c "printf 'n\n' | '$MENU' etc-hosts add qa-shop.internal 192.0.2.50"
+    [ "$status" -eq 1 ]
+    cmp "$SSHELF_ETC_HOSTS" "$BATS_TEST_TMPDIR/etc-hosts.orig"
+}
+
+@test "new offers an /etc/hosts name when the address is an IP" {
+    fake_keyring_tools
+    etc_setup
+    run bash -c "printf 'qa-api\n192.0.2.70\n\n\n4\ny\ny\ny\n\ny\n' | '$MENU' new"
+    [ "$status" -eq 0 ]
+    grep -qP '^192\.0\.2\.70\tqa-api\.internal$' "$SSHELF_ETC_HOSTS"
+}
+
+@test "etc-hosts notes loopback addresses but still adds them (tunnels)" {
+    etc_setup
+    run bash -c "printf 'y\n' | '$MENU' etc-hosts add tunnel.internal 127.0.0.1"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"loopback"* ]]
+    grep -qP '^127\.0\.0\.1\ttunnel\.internal$' "$SSHELF_ETC_HOSTS"
 }

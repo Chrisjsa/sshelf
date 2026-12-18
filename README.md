@@ -10,6 +10,7 @@ hosts in one menu. Pick an entry and it runs the script or opens the SSH session
 - Adds new SSH accesses step by step with `sshelf new`: existing key, new `.pem`, or a password kept in the desktop keyring.
 - Recovers a stored password with `sshelf pass` (copied to the clipboard, cleared after 30 s).
 - Converts one-line access scripts into `~/.ssh/config` entries with `sshelf import`.
+- Gives IPs friendly names in `/etc/hosts` with `sshelf etc-hosts`, for Postman, the browser and ssh alike.
 - Hands an access to someone else with `sshelf share`: an encrypted bundle for key logins, the command plus password for keyring logins.
 - Moves all your accesses to a new computer in one encrypted file with `sshelf backup` / `restore`.
 - Uses [fzf](https://github.com/junegunn/fzf) when it is installed, a numbered menu otherwise.
@@ -199,6 +200,38 @@ Host app-01 app-02
 - `-k ~/.ssh/keys` points `IdentityFile` at a new keys folder, once you have moved the keys there.
 - Scripts that do more than connect (tunnels, remote commands, variables) are skipped and listed, never guessed.
 - An existing output file is never overwritten.
+
+## Names for IPs: `sshelf etc-hosts`
+
+`~/.ssh/config` names only work for ssh. To call `https://qa-shop.internal/api` from Postman or the
+browser too, the name has to be in `/etc/hosts`:
+
+```console
+$ sshelf etc-hosts add qa-shop.internal          # IP taken from ssh host qa-shop
+Using the IP of ssh host qa-shop: 192.0.2.50
+
+Changes to /etc/hosts:
++# BEGIN sshelf (managed by sshelf etc-hosts; edit with care)
++192.0.2.50	qa-shop.internal
++# END sshelf
+Apply? [Y/n]
+Writing needs administrator rights; sudo may ask for your password.
+```
+
+- Only the marked `sshelf` block is changed. Names defined elsewhere in the file are never touched.
+- It shows the diff and asks first, and keeps a backup (`/etc/hosts.sshelf-bak-<date>`) of each change.
+- `sudo` is used only to write the file.
+- `sshelf new` offers this when the address you enter is an IP.
+- Prefer `.internal` or `.test`. `.local` goes through mDNS on Ubuntu and can make lookups slow.
+- **Loopback addresses** (`127.x.x.x`, `::1`) are accepted with a note. Such a name points to this
+  computer, so it only reaches the service in some setups:
+  - an SSH tunnel or port forward running here (`ssh -L 2225:target:22 …`, a VPN client, a proxy);
+  - a service running locally, such as a container or a dev server;
+  - an address that is only valid on a particular network (on site, behind a VPN). The name resolves
+    everywhere, but the connection only works where that route exists.
+
+  If the tunnel, container or network is not there, the connection is refused or times out. The
+  name is not the problem.
 
 ## Share an access: `sshelf share`
 
