@@ -154,3 +154,113 @@ ssh/lab-01" ]
     [ "$status" -eq 1 ]
     [[ "$output" == *"unknown option -x"* ]]
 }
+
+# --- Include ---------------------------------------------------------------
+
+@test "Include is followed: relative to ~/.ssh, globs, no infinite loops" {
+    mkdir -p "$HOME/.ssh/config.d"
+    printf 'Include config.d/*.conf\n' > "$HOME/.ssh/config.top"
+    cat "$HOME/.ssh/config" >> "$HOME/.ssh/config.top"
+    mv "$HOME/.ssh/config.top" "$HOME/.ssh/config"
+    printf 'Host app-01 app-02\n' > "$HOME/.ssh/config.d/a.conf"
+    printf 'Include ~/.ssh/config\nHost=app-03\n' > "$HOME/.ssh/config.d/b.conf"
+    run "$MENU" -l ssh/
+    [ "$status" -eq 0 ]
+    [ "$output" = "ssh/app-01
+ssh/app-02
+ssh/app-03
+ssh/bastion
+ssh/jump.example.test
+ssh/lab-01" ]
+}
+
+# --- import ----------------------------------------------------------------
+
+make_access_scripts() {
+    local d="$HOME/access"
+    mkdir -p "$d/keys" "$d/prod"
+    touch "$d/keys/team-a.pem" "$d/keys/solo.pem"
+    printf '#!/bin/bash\ncd %s/keys\nssh -i "team-a.pem" deploy@192.0.2.11\n' "$d" > "$d/app-01.sh"
+    printf '#!/bin/bash\nssh -i %s/keys/team-a.pem deploy@192.0.2.12 -p 2222\n' "$d" > "$d/app-02.sh"
+    printf '#!/bin/bash\nssh -p2200 -l admin -i "$HOME/access/keys/solo.pem" db.example.test\n' > "$d/prod/db.sh"
+    printf '#!/bin/bash\nsshpass -p s3cr3t-value ssh -p 2022 ops@legacy.example.test\n' > "$d/legacy.sh"
+    printf '#!/bin/bash\nssh -L 8080:localhost:80 web.example.test\n' > "$d/tunnel.sh"
+    printf '#!/bin/bash\nssh web.example.test uptime\n' > "$d/remote-cmd.sh"
+    printf '#!/bin/bash\necho hello\n' > "$d/not-ssh.sh"
+}
+
+@test "import builds Host blocks and a shared block for a shared key" {
+    make_access_scripts
+    run "$MENU" import "$HOME/access"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Host app-01
+    HostName 192.0.2.11
+    User deploy"* ]]
+    [[ "$output" == *"Host app-02
+    HostName 192.0.2.12
+    User deploy
+    Port 2222"* ]]
+    [[ "$output" == *"Host prod-db
+    HostName db.example.test
+    User admin
+    Port 2200
+    IdentityFile ~/access/keys/solo.pem
+    IdentitiesOnly yes"* ]]
+    [[ "$output" == *"# Shared key: 2 hosts use ~/access/keys/team-a.pem
+Host app-01 app-02
+    IdentityFile ~/access/keys/team-a.pem"* ]]
+    [[ "$output" == *"Imported 4 host(s), 3 skipped."* ]]
+    [[ "$output" == *"skipped  tunnel.sh: unsupported option -L"* ]]
+    [[ "$output" == *"skipped  remote-cmd.sh: runs a remote command"* ]]
+    [[ "$output" == *"skipped  not-ssh.sh: no ssh command"* ]]
+}
+
+@test "import never copies sshpass passwords" {
+    make_access_scripts
+    run "$MENU" import "$HOME/access"
+    [[ "$output" == *"Host legacy
+    HostName legacy.example.test
+    User ops
+    Port 2022
+    # Used sshpass: the password was NOT copied."* ]]
+    [[ "$output" != *"s3cr3t-value"* ]]
+}
+
+@test "import -k points keys at a new folder" {
+    make_access_scripts
+    run "$MENU" import -k "$HOME/.ssh/keys" "$HOME/access"
+    [[ "$output" == *"IdentityFile ~/.ssh/keys/team-a.pem"* ]]
+    [[ "$output" == *"IdentityFile ~/.ssh/keys/solo.pem"* ]]
+    [[ "$output" != *"~/access/keys/"*"IdentityFile"* ]]
+}
+
+@test "import -o writes a private file, never overwrites, and the menu picks it up" {
+    make_access_scripts
+    printf 'Include config.d/*.conf\n' > "$HOME/.ssh/config"
+    run "$MENU" import -o "$HOME/.ssh/config.d/access.conf" "$HOME/access"
+    [ "$status" -eq 0 ]
+    [ "$(stat -c %a "$HOME/.ssh/config.d/access.conf")" = "600" ]
+    [[ "$output" == *"Include config.d/access.conf"* ]]
+
+    run "$MENU" import -o "$HOME/.ssh/config.d/access.conf" "$HOME/access"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already exists"* ]]
+
+    SCRIPT_SELECTOR_DIR="$HOME/empty" run "$MENU" -l -d "$HOME/scripts" ssh/
+    [[ "$output" == *"ssh/app-01"* ]]
+    [[ "$output" == *"ssh/prod-db"* ]]
+}
+
+@test "import warns about names that already exist in the ssh config" {
+    make_access_scripts
+    printf 'Host legacy\n' >> "$HOME/.ssh/config"
+    run "$MENU" import "$HOME/access"
+    [[ "$output" == *"note     Host 'legacy' already exists"* ]]
+}
+
+@test "import flags missing keys" {
+    make_access_scripts
+    rm "$HOME/access/keys/solo.pem"
+    run "$MENU" import "$HOME/access"
+    [[ "$output" == *"note     prod-db: key not found at ~/access/keys/solo.pem"* ]]
+}
