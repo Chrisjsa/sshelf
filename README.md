@@ -16,6 +16,7 @@ hosts in one menu. Pick an entry and it runs the script or opens the SSH session
 - Gives IPs friendly names in `/etc/hosts` with `sshelf etc-hosts`, for Postman, the browser and ssh alike.
 - Hands an access to someone else with `sshelf share`: an encrypted bundle for key logins, the command plus password for keyring logins.
 - Moves all your accesses to a new computer in one encrypted file with `sshelf backup` / `restore`.
+- Completes with Tab: entry names, hosts, types, subcommands and options.
 - Uses [fzf](https://github.com/junegunn/fzf) when it is installed, a numbered menu otherwise.
 - Reads its settings from a flag, an environment variable or a config file. You never edit the script.
 - Passes `shellcheck` and has a [bats](https://github.com/bats-core/bats-core) test suite.
@@ -395,10 +396,31 @@ Safety:
 Keep the backup file and its passphrase in different places (for example, the file on a USB stick
 and the passphrase in your password manager). Never commit the backup to git.
 
+## Tab completion
+
+`install.sh` adds a marked block to `~/.bashrc` that loads `completions/sshelf.bash` for the name
+you chose. It asks first, and backs up `~/.bashrc` when it replaces an existing block. Then:
+
+```console
+$ sshelf la<Tab>              → sshelf lab-01
+$ sshelf -t <Tab>             → access  prod  qa  tasks
+$ sshelf pass <Tab>           → every SSH host, hidden ones included
+$ sshelf etc-hosts add la<Tab> → lab-01.internal
+$ sshelf restart -- <Tab>     → files, as arguments for the script
+```
+
+Names come from the command itself, so they follow your config file and ssh config. To load it by
+hand instead:
+
+```bash
+source /path/to/sshelf/completions/sshelf.bash
+complete -F _sshelf my-name     # only if the command has another name
+```
+
 ## Development
 
 ```bash
-shellcheck sshelf install.sh
+shellcheck sshelf install.sh completions/sshelf.bash
 bats tests/
 ```
 

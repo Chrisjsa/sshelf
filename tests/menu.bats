@@ -952,3 +952,69 @@ which_shell='if [ -n "$BASH_VERSION" ]; then echo "shell=bash"; else echo "shell
     [ "$status" -eq 1 ]
     [[ "$output" == *"'no-such-lang' is not installed"* ]]
 }
+
+# --- Tab completion ----------------------------------------------------------
+
+# complete WORD... : what Tab offers for the last word, one per line
+complete_words() {
+    bash -c 'source "$1"; shift; COMP_WORDS=("$@"); COMP_CWORD=$(( $# - 1 )); _sshelf; printf "%s\n" "${COMPREPLY[@]}"' \
+        _ "$BATS_TEST_DIRNAME/../completions/sshelf.bash" "$MENU" "$@"
+}
+
+@test "Tab completes subcommands and entry names, full and short" {
+    run complete_words ""
+    [[ "$output" == *"doctor"* && "$output" == *"etc-hosts"* ]]
+    [[ "$output" == *"prod/web"* && "$output" == *"lab-01"* && "$output" == *"ssh/lab-01"* ]]
+    run complete_words we
+    [ "$output" = "web" ]
+    run complete_words prod/
+    [ "$output" = "prod/web" ]
+}
+
+@test "Tab completes types after -t, options after -, and only -- after a name" {
+    run complete_words -t ""
+    [ "$output" = "access
+prod
+qa
+tasks" ]
+    run complete_words -l
+    [ "$output" = "-l" ]
+    run complete_words web ""
+    [ "$output" = "--" ]
+}
+
+@test "Tab completes hosts for pass and share, hidden hosts included" {
+    mkdir -p "$XDG_CONFIG_HOME/sshelf"
+    printf 'HIDE_HOSTS=bastion\n' > "$XDG_CONFIG_HOME/sshelf/config"
+    run complete_words pass ""
+    [ "$output" = "bastion
+jump.example.test
+lab-01" ]
+    run complete_words share la
+    [ "$output" = "lab-01" ]
+    run complete_words pass -
+    [[ "$output" == *"-e"* ]]
+}
+
+@test "Tab completes etc-hosts actions, names to add and names to remove" {
+    printf '127.0.0.1\tlocalhost\n\n# BEGIN sshelf (managed by sshelf etc-hosts; edit with care)\n192.0.2.10\tlab-01.internal\n# END sshelf\n' > "$SSHELF_ETC_HOSTS"
+    run complete_words etc-hosts ""
+    [ "$output" = "list
+add
+remove
+-h" ]
+    run complete_words etc-hosts add la
+    [ "$output" = "lab-01.internal" ]
+    run complete_words etc-hosts remove ""
+    [ "$output" = "lab-01.internal" ]
+}
+
+@test "after -- Tab offers files, and __complete prints nothing on errors" {
+    touch "$HOME/scripts/input.txt"
+    cd "$HOME/scripts"
+    run complete_words web -- inp
+    [ "$output" = "input.txt" ]
+    run "$MENU" __complete nonsense
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+}

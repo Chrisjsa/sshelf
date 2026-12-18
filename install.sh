@@ -245,30 +245,47 @@ check_dependencies() {
     say ""
 }
 
-ensure_path_line() {
-    local dir=$1 line
-    in_path "$dir" && return 0
+# The marked block in ~/.bashrc: the PATH line (only when DIR is not in PATH
+# already) and the Tab completion for NAME. Replaced as a whole, after asking.
+ensure_bashrc_block() {
+    local dir=$1 name=$2 path_line="" comp_file comp_line current="" wanted stamp line
     if [[ -f $BASHRC ]] && grep -qxF "$MARK_BEGIN" "$BASHRC"; then
-        say "$(tilde "$dir") is not in this shell's PATH yet, but ~/.bashrc already adds it: open a new terminal."
+        current=$(sed -n "/^$MARK_BEGIN\$/,/^$MARK_END\$/{/^$MARK_BEGIN\$/d;/^$MARK_END\$/d;p}" "$BASHRC")
+    fi
+    # Keep a PATH line we added before (removing it would break the next shell).
+    path_line=$(grep -m1 '^export PATH=' <<< "$current" || true)
+    if [[ -z $path_line ]] && ! in_path "$dir"; then
+        if [[ $dir == "$HOME"/* ]]; then
+            path_line="export PATH=\"\$HOME/${dir#"$HOME"/}:\$PATH\""
+        else
+            path_line="export PATH=\"$dir:\$PATH\""
+        fi
+        say "$(tilde "$dir") is not in your PATH."
+    fi
+    comp_file=$REPO_DIR/completions/sshelf.bash
+    if [[ $comp_file == "$HOME"/* ]]; then comp_file="\$HOME/${comp_file#"$HOME"/}"; fi
+    comp_line="[[ -r \"$comp_file\" ]] && . \"$comp_file\" && complete -F _sshelf $name   # Tab completion"
+    wanted=$(printf '%s\n%s' "$path_line" "$comp_line" | sed '/^$/d')
+
+    [[ $current == "$wanted" ]] && return 0
+    say "Block for $name in ~/.bashrc (PATH and Tab completion):"
+    while IFS= read -r line; do say "  $line"; done <<< "$wanted"
+    if ! confirm "Write it to ~/.bashrc?" y; then
+        say "Add these lines to your shell startup file yourself:"
+        while IFS= read -r line; do say "  $line"; done <<< "$wanted"
         return 0
     fi
-    if [[ $dir == "$HOME"/* ]]; then
-        line="export PATH=\"\$HOME/${dir#"$HOME"/}:\$PATH\""
-    else
-        line="export PATH=\"$dir:\$PATH\""
+    if (( dry_run )); then
+        say "  [dry-run] write the block to ~/.bashrc"
+        return 0
     fi
-    say "$(tilde "$dir") is not in your PATH."
-    if confirm "Add it to ~/.bashrc? ($line)" y; then
-        if (( dry_run )); then
-            say "  [dry-run] append to ~/.bashrc: $line"
-        else
-            printf '\n%s\n%s\n%s\n' "$MARK_BEGIN" "$line" "$MARK_END" >> "$BASHRC"
-            say "Added. Open a new terminal, or run: source ~/.bashrc"
-        fi
-    else
-        say "Add this line to your shell startup file yourself:"
-        say "  $line"
+    if [[ -n $current ]]; then
+        stamp=$(date +%Y%m%d-%H%M%S)
+        cp -p -- "$BASHRC" "$BASHRC.bak-$stamp"
+        sed -i "/^$MARK_BEGIN\$/,/^$MARK_END\$/d" "$BASHRC"
     fi
+    printf '\n%s\n%s\n%s\n' "$MARK_BEGIN" "$wanted" "$MARK_END" >> "$BASHRC"
+    say "Written. Open a new terminal, or run: source ~/.bashrc"
 }
 
 write_config() {
@@ -376,7 +393,7 @@ do_install() {
     done
 
     write_config "$rescued"
-    ensure_path_line "$dir"
+    ensure_bashrc_block "$dir" "$name"
     say ""
     say "Done. Run: $name        (help: $name -h)"
 }
@@ -414,7 +431,7 @@ do_uninstall() {
         do_run sed -i "/^$LEGACY_MARK_BEGIN\$/,/^$LEGACY_MARK_END\$/d" "$BASHRC"
     fi
     if [[ -f $BASHRC ]] && grep -qxF "$MARK_BEGIN" "$BASHRC"; then
-        say "Removing the PATH lines from ~/.bashrc (backup: ~/.bashrc.bak)"
+        say "Removing the sshelf block (PATH, Tab completion) from ~/.bashrc (backup: ~/.bashrc.bak)"
         if (( dry_run )); then
             say "  [dry-run] delete the sshelf block from ~/.bashrc"
         else

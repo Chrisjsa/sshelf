@@ -1876,12 +1876,45 @@ TOOLS
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# __complete: word lists for the Tab completion in completions/sshelf.bash.
+# Not part of the public interface; prints nothing on errors.
+# ---------------------------------------------------------------------------
+
+cmd_complete() {
+    local what=${1:-} i
+    {
+        case $what in
+            entries|types)
+                [[ -d $scripts_dir ]] && collect_scripts "$scripts_dir"
+                [[ $ssh_config == none ]] || collect_ssh_hosts "$ssh_config"
+                if [[ $what == types ]]; then
+                    printf '%s\n' "${types[@]}"
+                else
+                    for i in "${!labels[@]}"; do
+                        printf '%s\n%s\n' "${labels[i]}" "${labels[i]##*/}"
+                    done
+                fi
+                ;;
+            hosts)
+                [[ $ssh_config == none ]] || collect_ssh_hosts "$ssh_config"
+                (( ${#ssh_seen_hosts[@]} )) && printf '%s\n' "${!ssh_seen_hosts[@]}"
+                ;;
+            etc-names)
+                [[ -r $(etc_hosts_file) ]] && etc_hosts_entries | awk '{ print $2 }'
+                ;;
+        esac
+    } 2>/dev/null | LC_ALL=C sort -u
+    return 0
+}
+
 main() {
     local opt_dir="" list_only=0 no_fzf=0 opt filter="" cmd="" only_type=""
     case ${1:-} in
         import|new|pass|backup|restore|share) cmd=$1; shift ;;
         etc-hosts) cmd=etc_hosts; shift ;;
         doctor) cmd=doctor; shift ;;
+        __complete) cmd=complete; shift ;;
     esac
     while [[ -z $cmd ]] && getopts ":d:t:alnhV" opt; do
         case $opt in

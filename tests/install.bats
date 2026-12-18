@@ -49,8 +49,9 @@ old_copy() {   # an outdated menu with a hardcoded folder, like the 2024 version
     [ "$(realpath "$HOME/bin/ssh-menu.sh")" = "$MENU_REAL" ]
     ls "$HOME"/bin/ssh-menu.sh.bak-* >/dev/null
     grep -qx 'SCRIPTS_DIR=~/access' "$XDG_CONFIG_HOME/sshelf/config"
-    # ~/bin is already in PATH: .bashrc is left alone
-    [ ! -s "$HOME/.bashrc" ]
+    # ~/bin is already in PATH: the block only loads the Tab completion
+    ! grep -q 'export PATH' "$HOME/.bashrc"
+    grep -q 'complete -F _sshelf ssh-menu.sh' "$HOME/.bashrc"
 }
 
 @test "with a new name, the old copy is renamed so it stops running" {
@@ -177,4 +178,30 @@ SH
     [ "$status" -eq 0 ]
     [[ "$output" == *"[dry-run] keyring: move qa-1"* ]]
     [ "$before" = "$(find "$HOME" -path "$HOME/.kr" -prune -o -print | sort; cat "$HOME/.ssh/config" "$HOME/.bashrc"; ls "$HOME/.kr")" ]
+}
+
+# --- Tab completion ----------------------------------------------------------
+
+@test "the bashrc block loads the Tab completion for the chosen name, and it works" {
+    run "$INSTALL" -y -n shelf
+    [ "$status" -eq 0 ]
+    grep -q 'completions/sshelf.bash" && complete -F _sshelf shelf' "$HOME/.bashrc"
+    run bash -c "source '$HOME/.bashrc' && complete -p shelf"
+    [[ "$output" == *"-F _sshelf shelf"* ]]
+}
+
+@test "an old PATH-only block is upgraded in place, keeping the PATH line, with a backup" {
+    printf '\n# >>> sshelf >>>\nexport PATH="$HOME/.local/bin:$PATH"\n# <<< sshelf <<<\n' >> "$HOME/.bashrc"
+    run "$INSTALL" -y
+    [ "$status" -eq 0 ]
+    [ "$(grep -c '>>> sshelf >>>' "$HOME/.bashrc")" = "1" ]
+    grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' "$HOME/.bashrc"
+    grep -q 'complete -F _sshelf sshelf' "$HOME/.bashrc"
+    ls "$HOME"/.bashrc.bak-* >/dev/null
+}
+
+@test "declining the block leaves .bashrc untouched and prints the lines" {
+    run bash -c "printf '\n\nn\nn\n' | '$INSTALL'"
+    [[ "$output" == *"Add these lines to your shell startup file yourself"* ]]
+    [ ! -s "$HOME/.bashrc" ]
 }

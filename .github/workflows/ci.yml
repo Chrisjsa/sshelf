@@ -12,6 +12,6 @@ jobs:
       - name: Install shellcheck, bats and 7zip
         run: sudo apt-get update && sudo apt-get install -y shellcheck bats 7zip
       - name: Lint
-        run: shellcheck sshelf install.sh
+        run: shellcheck sshelf install.sh completions/sshelf.bash
       - name: Test
         run: bats tests/
