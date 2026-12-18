@@ -10,6 +10,7 @@ hosts in one menu. Pick an entry and it runs the script or opens the SSH session
 - Adds new SSH accesses step by step with `sshelf new`: existing key, new `.pem`, or a password kept in the desktop keyring.
 - Recovers a stored password with `sshelf pass` (copied to the clipboard, cleared after 30 s).
 - Converts one-line access scripts into `~/.ssh/config` entries with `sshelf import`.
+- Checks your setup with `sshelf doctor`: permissions, keys without passphrase, passwords left in scripts.
 - Gives IPs friendly names in `/etc/hosts` with `sshelf etc-hosts`, for Postman, the browser and ssh alike.
 - Hands an access to someone else with `sshelf share`: an encrypted bundle for key logins, the command plus password for keyring logins.
 - Moves all your accesses to a new computer in one encrypted file with `sshelf backup` / `restore`.
@@ -200,6 +201,35 @@ Host app-01 app-02
 - `-k ~/.ssh/keys` points `IdentityFile` at a new keys folder, once you have moved the keys there.
 - Scripts that do more than connect (tunnels, remote commands, variables) are skipped and listed, never guessed.
 - An existing output file is never overwritten.
+
+## Health check: `sshelf doctor`
+
+```console
+$ sshelf doctor ~/old-access-scripts
+Permissions
+  warn  ssh config ~/.ssh/config is 664; should be 600 (chmod 600 ~/.ssh/config)
+Keys
+  warn  ~/.ssh/keys/team-a.pem has no passphrase (ssh-keygen -p -f ~/.ssh/keys/team-a.pem)
+  info  ~/.ssh/keys/team-a.pem opens 6 hosts: app-01 app-02 ...
+Secrets in scripts
+  warn  ~/old-access-scripts/legacy.sh has a password written in it (sshpass -p); move it to the keyring
+Summary: 0 problem(s), 3 warning(s).
+```
+
+It changes nothing and never prints a secret, only file and host names. It checks:
+
+- the tools sshelf can use;
+- permissions of `~/.ssh`, the ssh config files, the keys folder and each key;
+- keys that are missing, have no passphrase, are unused, or open several hosts;
+- hosts marked for the keyring without a password, and stored passwords for hosts that no longer exist;
+- that `~/.ssh/config` includes the file `sshelf new` writes to;
+- the scripts directory, plus any folder you name, for `sshpass -p` passwords, pasted private keys
+  and loose key files;
+- names in the `sshelf` block of `/etc/hosts` that no access uses;
+- leftovers from the old name.
+
+`--fix` offers to fix the permission problems it found, and nothing else. The exit status is 0 when
+all is good, 1 with warnings and 2 with problems, so it can run from a script or cron job.
 
 ## Names for IPs: `sshelf etc-hosts`
 

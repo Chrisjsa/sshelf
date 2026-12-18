@@ -671,3 +671,93 @@ etc_setup() {
     [[ "$output" == *"loopback"* ]]
     grep -qP '^127\.0\.0\.1\ttunnel\.internal$' "$SSHELF_ETC_HOSTS"
 }
+
+# --- doctor ----------------------------------------------------------------
+
+doctor_setup() {
+    fake_keyring_tools
+    mkdir -p "$HOME/.ssh/config.d" "$HOME/.ssh/keys"
+    chmod 700 "$HOME/.ssh" "$HOME/.ssh/keys"
+    ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/keys/open.pem" -C test        # no passphrase
+    ssh-keygen -q -t ed25519 -N 'pp-123' -f "$HOME/.ssh/keys/locked.pem" -C test
+    ssh-keygen -q -t ed25519 -N 'pp-123' -f "$HOME/.ssh/keys/spare.pem" -C test # used by nobody
+    printf 'Include config.d/sshelf.conf\n' > "$HOME/.ssh/config"
+    cat > "$HOME/.ssh/config.d/sshelf.conf" <<'CFG'
+Host app-01 app-02
+    IdentityFile ~/.ssh/keys/open.pem
+Host db
+    IdentityFile ~/.ssh/keys/locked.pem
+Host gone
+    IdentityFile ~/.ssh/keys/missing.pem
+Host qa-shop
+    HostName 192.0.2.50
+    # sshelf: keyring
+CFG
+    chmod 600 "$HOME/.ssh/config" "$HOME/.ssh/config.d/sshelf.conf"
+    printf '#!/bin/bash\nsshpass -p hunter2 ssh ops@192.0.2.9\n' > "$HOME/scripts/legacy.sh"
+}
+
+@test "doctor reports problems without printing secrets, and changes nothing" {
+    doctor_setup
+    chmod 664 "$HOME/.ssh/config"
+    before=$(find "$HOME/.ssh" -printf '%m %p\n' | sort)
+    run "$MENU" doctor
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"warn  ssh config ~/.ssh/config is 664; should be 600"* ]]
+    [[ "$output" == *"FAIL  ~/.ssh/keys/missing.pem is used by gone but does not exist"* ]]
+    [[ "$output" == *"warn  ~/.ssh/keys/open.pem has no passphrase"* ]]
+    [[ "$output" != *"locked.pem has no passphrase"* ]]
+    [[ "$output" == *"info  ~/.ssh/keys/open.pem opens 2 hosts: app-01 app-02"* ]] ||
+        [[ "$output" == *"info  ~/.ssh/keys/open.pem opens 2 hosts: app-02 app-01"* ]]
+    [[ "$output" == *"info  ~/.ssh/keys/spare.pem is not used by any host"* ]]
+    [[ "$output" == *"warn  qa-shop is marked for the keyring but has no password"* ]]
+    [[ "$output" == *"warn  ~/scripts/legacy.sh has a password written in it"* ]]
+    [[ "$output" != *"hunter2"* ]]
+    [ "$before" = "$(find "$HOME/.ssh" -printf '%m %p\n' | sort)" ]
+}
+
+@test "doctor --fix repairs permissions only after asking" {
+    doctor_setup
+    chmod 664 "$HOME/.ssh/config"
+    chmod 644 "$HOME/.ssh/keys/locked.pem"
+    run bash -c "printf 'n\n' | '$MENU' doctor --fix"
+    [ "$(stat -c %a "$HOME/.ssh/config")" = "664" ]
+    run bash -c "printf 'y\n' | '$MENU' doctor --fix"
+    [[ "$output" == *"Fixed 2 permission(s)."* ]]
+    [ "$(stat -c %a "$HOME/.ssh/config")" = "600" ]
+    [ "$(stat -c %a "$HOME/.ssh/keys/locked.pem")" = "600" ]
+}
+
+@test "doctor scans extra folders and spots pasted private keys" {
+    doctor_setup
+    mkdir -p "$HOME/old"
+    printf '#!/bin/bash\ncat <<K\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc\nK\n' > "$HOME/old/k.sh"
+    run "$MENU" doctor "$HOME/old"
+    [[ "$output" == *"FAIL  ~/old/k.sh contains a private key"* ]]
+    fake_private_key "$HOME/old/pems/loose.pem"
+    run "$MENU" doctor "$HOME/old"
+    [[ "$output" == *"warn  ~/old/pems/loose.pem is a private key outside ~/.ssh"* ]]
+}
+
+@test "doctor flags a hosts file that ~/.ssh/config does not include, and old-name leftovers" {
+    doctor_setup
+    : > "$HOME/.ssh/config"
+    mkdir -p "$XDG_CONFIG_HOME/script-selector"
+    run "$MENU" doctor
+    [[ "$output" == *"sshelf.conf is not included by ~/.ssh/config"* ]]
+    [[ "$output" == *"script-selector still exists"* ]]
+}
+
+@test "doctor is quiet and exits 0 on a healthy setup" {
+    fake_keyring_tools
+    rm -f "$HOME/scripts"/*.sh "$HOME/scripts"/*/*.sh
+    mkdir -p "$HOME/.ssh/config.d" "$HOME/.ssh/keys"
+    chmod 700 "$HOME/.ssh" "$HOME/.ssh/keys"
+    ssh-keygen -q -t ed25519 -N 'pp-123' -f "$HOME/.ssh/keys/k.pem" -C test
+    printf 'Include config.d/sshelf.conf\n' > "$HOME/.ssh/config"
+    printf 'Host web\n    HostName 192.0.2.5\n    IdentityFile ~/.ssh/keys/k.pem\n' > "$HOME/.ssh/config.d/sshelf.conf"
+    chmod 600 "$HOME/.ssh/config" "$HOME/.ssh/config.d/sshelf.conf"
+    run "$MENU" doctor
+    [[ "$output" == *"Summary: 0 problem(s), 0 warning(s)."* ]]
+    [ "$status" -eq 0 ]
+}
