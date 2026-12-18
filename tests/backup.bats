@@ -2,7 +2,7 @@
 # backup/restore round trips with real gpg, a fake keyring and throwaway HOMEs.
 # "home" plays the old computer, "home2" the new one.
 
-MENU="$BATS_TEST_DIRNAME/../menu.sh"
+MENU="$BATS_TEST_DIRNAME/../sshelf"
 
 use_home() {   # use_home DIR: point HOME and the fake tools at DIR
     export HOME="$1" XDG_CONFIG_HOME="$1/.config" GNUPGHOME="$1/.gnupg"
@@ -25,20 +25,20 @@ SH
 
 setup() {
     export ORIG_PATH=${ORIG_PATH:-$PATH}
-    unset SCRIPT_SELECTOR_DIR SCRIPT_SELECTOR_CONFIG
+    unset SSHELF_DIR SSHELF_CONFIG
     PASS="$BATS_TEST_TMPDIR/passphrase"
     printf 'correct horse battery staple\n' > "$PASS"
     BACKUP="$BATS_TEST_TMPDIR/accesses.gpg"
 
     use_home "$BATS_TEST_TMPDIR/home"
-    mkdir -p "$HOME/.ssh/config.d" "$HOME/.ssh/keys" "$HOME/scripts" "$XDG_CONFIG_HOME/script-selector"
+    mkdir -p "$HOME/.ssh/config.d" "$HOME/.ssh/keys" "$HOME/scripts" "$XDG_CONFIG_HOME/sshelf"
     printf 'Include config.d/*.conf\n\nHost *\n    ServerAliveInterval 30\n' > "$HOME/.ssh/config"
-    printf 'Host app-01\n    HostName 192.0.2.11\n    IdentityFile ~/.ssh/keys/team-a.pem\n\nHost qa-shop\n    HostName 192.0.2.50\n    # script-selector: keyring\n' \
-        > "$HOME/.ssh/config.d/script-selector.conf"
+    printf 'Host app-01\n    HostName 192.0.2.11\n    IdentityFile ~/.ssh/keys/team-a.pem\n\nHost qa-shop\n    HostName 192.0.2.50\n    # sshelf: keyring\n' \
+        > "$HOME/.ssh/config.d/sshelf.conf"
     printf -- '-----BEGIN RSA PRIVATE KEY-----\nKEYMATERIAL-123\n-----END RSA PRIVATE KEY-----\n' > "$HOME/.ssh/keys/team-a.pem"
     printf 'ssh-rsa AAAA team-a\n' > "$HOME/.ssh/keys/team-a.pem.pub"
     chmod 600 "$HOME/.ssh/keys/team-a.pem"
-    printf 'SCRIPTS_DIR=~/scripts\n' > "$XDG_CONFIG_HOME/script-selector/config"
+    printf 'SCRIPTS_DIR=~/scripts\n' > "$XDG_CONFIG_HOME/sshelf/config"
     printf 'echo task\n' > "$HOME/scripts/task.sh"
     mkdir -p "$HOME/.keyring"
     printf 'qa-PASSWORD-456' > "$HOME/.keyring/qa-shop"
@@ -61,9 +61,9 @@ teardown() {
     [[ "$output" == *"Restored 5 file(s), 1 password(s)."* ]]
     old="$BATS_TEST_TMPDIR/home"
     cmp "$old/.ssh/config" "$HOME/.ssh/config"
-    cmp "$old/.ssh/config.d/script-selector.conf" "$HOME/.ssh/config.d/script-selector.conf"
+    cmp "$old/.ssh/config.d/sshelf.conf" "$HOME/.ssh/config.d/sshelf.conf"
     cmp "$old/.ssh/keys/team-a.pem" "$HOME/.ssh/keys/team-a.pem"
-    cmp "$old/.config/script-selector/config" "$HOME/.config/script-selector/config"
+    cmp "$old/.config/sshelf/config" "$HOME/.config/sshelf/config"
     [ "$(stat -c %a "$HOME/.ssh/keys/team-a.pem")" = "600" ]
     [ "$(stat -c %a "$HOME/.ssh/keys/team-a.pem.pub")" = "644" ]
     [ "$(stat -c %a "$HOME/.ssh")" = "700" ]

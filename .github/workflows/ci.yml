@@ -9,9 +9,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install shellcheck and bats
-        run: sudo apt-get update && sudo apt-get install -y shellcheck bats
+      - name: Install shellcheck, bats and 7zip
+        run: sudo apt-get update && sudo apt-get install -y shellcheck bats 7zip
       - name: Lint
-        run: shellcheck menu.sh install.sh
+        run: shellcheck sshelf install.sh
       - name: Test
         run: bats tests/

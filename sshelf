@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# menu.sh - pick and run a script or an SSH host from one menu.
+# sshelf - pick and run a script or an SSH host from one menu.
 #
 # Entries come from two sources:
 #   * *.sh files under the scripts directory (subfolders become groups)
 #   * concrete Host entries of the SSH config, Include files too ("ssh" group)
 #
-# "menu.sh import" converts one-line access scripts into ssh config entries.
+# "sshelf import" converts one-line access scripts into ssh config entries.
 #
 # Uses fzf when it is installed and the terminal is interactive,
 # a numbered menu otherwise. Requires bash >= 4.
@@ -14,7 +14,7 @@
 set -euo pipefail
 
 readonly PROG=${0##*/}
-readonly VERSION="2.2.0"
+readonly VERSION="3.0.0"
 
 usage() {
     cat <<EOF
@@ -22,6 +22,7 @@ Usage: $PROG [options] [FILTER]
        $PROG new                                    add an SSH access step by step
        $PROG pass [-p|-e|-r] HOST                   keyring password of a host
        $PROG import [-o FILE] [-k KEYS_DIR] [DIR]   scripts -> ssh config entries
+       $PROG share [-o FILE] [-p] HOST              hand an access to someone else
        $PROG backup [-o FILE] [-s]                  encrypted backup of your accesses
        $PROG restore BACKUP                         restore it on this computer
        (each command has its own -h)
@@ -40,13 +41,13 @@ Options:
   -V              Show version.
 
 Settings, highest priority first:
-  -d DIR  >  \$SCRIPT_SELECTOR_DIR  >  SCRIPTS_DIR in the config file  >  ~/scripts
+  -d DIR  >  \$SSHELF_DIR  >  SCRIPTS_DIR in the config file  >  ~/scripts
 
-Config file: \${SCRIPT_SELECTOR_CONFIG:-\${XDG_CONFIG_HOME:-~/.config}/script-selector/config}
+Config file: \${SSHELF_CONFIG:-\${XDG_CONFIG_HOME:-~/.config}/sshelf/config}
   SCRIPTS_DIR=~/scripts       # folder with your *.sh scripts
   SSH_CONFIG=~/.ssh/config    # "none" disables SSH hosts
   USE_FZF=auto                # auto | never
-  HOSTS_FILE=~/.ssh/config.d/script-selector.conf   # where "new" writes
+  HOSTS_FILE=~/.ssh/config.d/sshelf.conf   # where "new" writes
   KEYS_DIR=~/.ssh/keys        # where "new" keeps key files
   HIDE_HOSTS=github.com* gitlab.com*   # hosts kept out of the menu (globs)
 EOF
@@ -71,6 +72,22 @@ trim() {
     s=${s#"${s%%[![:space:]]*}"}
     s=${s%"${s##*[![:space:]]}"}
     printf '%s' "$s"
+}
+
+# Config file: $SSHELF_CONFIG, else ~/.config/sshelf/config, else the file
+# used before the rename (~/.config/script-selector/config) if only that exists.
+config_path() {
+    local base=${XDG_CONFIG_HOME:-$HOME/.config} legacy
+    if [[ -n ${SSHELF_CONFIG:-${SCRIPT_SELECTOR_CONFIG:-}} ]]; then
+        printf '%s' "${SSHELF_CONFIG:-$SCRIPT_SELECTOR_CONFIG}"
+        return
+    fi
+    legacy=$base/script-selector/config
+    if [[ ! -e $base/sshelf/config && -e $legacy ]]; then
+        printf '%s' "$legacy"
+    else
+        printf '%s' "$base/sshelf/config"
+    fi
 }
 
 # Read KEY=value pairs without sourcing the file (it is data, not code).
@@ -121,7 +138,11 @@ collect_scripts() {
 # Include is followed like OpenSSH does: globs allowed, relative paths
 # are relative to ~/.ssh, at most 16 levels deep.
 declare -A ssh_seen_hosts=() ssh_seen_files=() ssh_host_file=() ssh_keyring=() ssh_key_use=()
-readonly KEYRING_MARKER="# script-selector: keyring"
+# First value of hostname/user/port/identityfile/proxyjump per concrete host,
+# keyed "host|option" (wildcard blocks such as "Host *" are not applied).
+declare -A ssh_opt=()
+readonly KEYRING_MARKER="# sshelf: keyring"
+readonly LEGACY_MARKER="# script-selector: keyring"   # name before 3.0, still honoured
 
 collect_ssh_hosts() { parse_ssh_file "$1" 0; }
 
@@ -146,7 +167,7 @@ parse_ssh_file() {
     ssh_seen_files[$file]=1
     while IFS= read -r line || [[ -n $line ]]; do
         line=$(trim "$line")
-        if [[ ${line,,} == "$KEYRING_MARKER" ]]; then
+        if [[ ${line,,} == "$KEYRING_MARKER" || ${line,,} == "$LEGACY_MARKER" ]]; then
             for name in "${block[@]}"; do ssh_keyring[$name]=1; done
             continue
         fi
@@ -168,9 +189,17 @@ parse_ssh_file() {
                     is_hidden "$name" || add_entry "ssh/$name" ssh "$name"
                 done
                 ;;
-            identityfile)
-                key=$(expand_tilde "${words[0]:-}")
-                [[ -n $key ]] && ssh_key_use[$key]=$(( ${ssh_key_use[$key]:-0} + ${#block[@]} ))
+            match)
+                block=()
+                ;;
+            hostname|user|port|identityfile|proxyjump)
+                for name in "${block[@]}"; do
+                    [[ -n ${ssh_opt[$name|${keyword,,}]+set} ]] || ssh_opt[$name|${keyword,,}]=${words[0]:-}
+                done
+                if [[ ${keyword,,} == identityfile ]]; then
+                    key=$(expand_tilde "${words[0]:-}")
+                    [[ -n $key ]] && ssh_key_use[$key]=$(( ${ssh_key_use[$key]:-0} + ${#block[@]} ))
+                fi
                 ;;
             include)
                 for pattern in "${words[@]}"; do
@@ -199,13 +228,24 @@ keyring_require() {
 }
 
 keyring_store() {
-    printf '%s' "$2" | secret-tool store --label="script-selector: $1" \
-        service script-selector host "$1"
+    printf '%s' "$2" | secret-tool store --label="sshelf: $1" \
+        service sshelf host "$1"
 }
 
-keyring_lookup() { secret-tool lookup service script-selector host "$1" 2>/dev/null; }
+# Entries saved before the rename (service "script-selector") are still found.
+keyring_lookup() {
+    local pw
+    pw=$(secret-tool lookup service sshelf host "$1" 2>/dev/null) && [[ -n $pw ]] ||
+        pw=$(secret-tool lookup service script-selector host "$1" 2>/dev/null) || return 1
+    [[ -n $pw ]] && printf '%s' "$pw"
+}
 
-keyring_clear() { secret-tool clear service script-selector host "$1" 2>/dev/null; }
+keyring_clear() {
+    local ok=1
+    secret-tool clear service sshelf host "$1" 2>/dev/null && ok=0
+    secret-tool clear service script-selector host "$1" 2>/dev/null && ok=0
+    return "$ok"
+}
 
 # Connect to a host; hosts marked for the keyring get their password via sshpass.
 # The password goes through the SSHPASS variable, never on the command line.
@@ -543,7 +583,7 @@ ask_secret() {   # ask_secret VAR "Question": hidden input, typed twice
 
 # Copy to the clipboard and clear it after CLIP_SECONDS if it still holds the value.
 clipboard_copy() {
-    local value=$1 secs=${SCRIPT_SELECTOR_CLIP_SECONDS:-30}
+    local value=$1 secs=${SSHELF_CLIP_SECONDS:-${SCRIPT_SELECTOR_CLIP_SECONDS:-30}}
     local -a copy paste clear
     if [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v wl-copy >/dev/null; then
         copy=(wl-copy) paste=(wl-paste -n) clear=(wl-copy --clear)
@@ -680,7 +720,7 @@ Add an SSH access step by step: name, address, user, port and how to log in
 (an existing key, a new key file, or a password kept in the keyring).
 Nothing is written until you confirm the summary.
 
-The entry goes to HOSTS_FILE (default ~/.ssh/config.d/script-selector.conf)
+The entry goes to HOSTS_FILE (default ~/.ssh/config.d/sshelf.conf)
 and new key files to KEYS_DIR (default ~/.ssh/keys), both set in the config file.
 EOF
 }
@@ -869,13 +909,13 @@ backup_usage() {
 Usage: $PROG backup [-o FILE] [-s] [--passphrase-file FILE]
 
 Pack your accesses into one file encrypted with gpg (AES-256):
-  - the Script Selector config file
+  - the sshelf config file
   - ~/.ssh/config and every file it includes (inside ~/.ssh)
   - every key file it uses, plus the files in KEYS_DIR
   - the keyring passwords of the hosts marked for the keyring
   - with -s, the scripts directory too
 
-  -o FILE                Output (default ~/script-selector-backup-<date>.gpg;
+  -o FILE                Output (default ~/sshelf-backup-<date>.gpg;
                          never overwritten).
   -s                     Include the scripts directory.
   --passphrase-file F    Read the passphrase from F (for automation);
@@ -902,7 +942,7 @@ EOF
 make_private_tmp() {
     local base=${XDG_RUNTIME_DIR:-}
     [[ -n $base && -d $base && -w $base ]] || base=${TMPDIR:-/tmp}
-    stage=$(umask 077; mktemp -d "$base/script-selector.XXXXXX")
+    stage=$(umask 077; mktemp -d "$base/sshelf.XXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
 }
 
@@ -926,7 +966,7 @@ cmd_backup() {
         shift
     done
     command -v gpg >/dev/null || die "gpg not found (sudo apt install gnupg)"
-    out=${out:-$HOME/script-selector-backup-$(date +%Y%m%d).gpg}
+    out=${out:-$HOME/sshelf-backup-$(date +%Y%m%d).gpg}
     [[ -e $out ]] && die "backup: $out already exists; choose another name with -o"
     gpg_passphrase_args "$pass_file"
 
@@ -946,7 +986,8 @@ cmd_backup() {
         bk_seen[$path]=1
         files+=("$path")
     }
-    local cfg=${SCRIPT_SELECTOR_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/script-selector/config}
+    local cfg
+    cfg=$(config_path)
     add_file "$cfg"
     for f in "${!ssh_seen_files[@]}"; do add_file "$f"; done
     for k in "${!ssh_key_use[@]}"; do add_file "$k"; add_file "$k.pub"; done
@@ -982,7 +1023,7 @@ cmd_backup() {
             warn "secret-tool not found: keyring passwords are NOT included"
         fi
     fi
-    printf 'script-selector backup\nversion=%s\ndate=%s\nfiles=%d\npasswords=%d\n' \
+    printf 'sshelf backup\nversion=%s\ndate=%s\nfiles=%d\npasswords=%d\n' \
         "$VERSION" "$(date -Is)" "${#files[@]}" "$n_pw" > "$stage/MANIFEST"
 
     printf 'Backup contents:\n' >&2
@@ -1033,8 +1074,8 @@ cmd_restore() {
             die "restore: unexpected path in backup: $name"
         [[ /$name/ != */../* ]] || die "restore: unsafe path in backup: $name"
     done < <(tar -tvzf "$stage/backup.tgz")
-    grep -qx 'script-selector backup' <(tar -xzOf "$stage/backup.tgz" MANIFEST 2>/dev/null) ||
-        die "restore: $src is not a Script Selector backup"
+    grep -qxE '(sshelf|script-selector) backup' <(tar -xzOf "$stage/backup.tgz" MANIFEST 2>/dev/null) ||
+        die "restore: $src is not a sshelf backup"
     mkdir "$stage/x"
     tar -C "$stage/x" -xzpf "$stage/backup.tgz" --no-same-owner
 
@@ -1098,10 +1139,161 @@ cmd_restore() {
     printf '\n' >&2
 }
 
+# ---------------------------------------------------------------------------
+# share: hand an access to someone else.
+# ---------------------------------------------------------------------------
+
+share_usage() {
+    cat <<EOF
+Usage: $PROG share [-o FILE] [-p] HOST
+
+Prepare an access to HOST for someone else.
+
+  Key login:       builds an encrypted .7z (AES-256, file names hidden) with
+                   the key and a ready-to-run connect.sh next to it, plus a
+                   random archive password.
+  Keyring login:   prints the ssh command; the password goes to the clipboard.
+
+  -o FILE   Archive path (default ~/share-<host>-<date>.7z; never overwritten).
+  -p        Print passwords instead of copying them to the clipboard.
+  -h        Show this help.
+
+Send the archive (or command) and the password through different channels.
+If the key also opens other hosts, you are told and asked first.
+EOF
+}
+
+quote_args() {   # " arg1 arg2" shell-quoted, or nothing for no arguments
+    (( $# )) && printf ' %q' "$@"
+    return 0
+}
+
+random_password() {   # 24 characters, no ambiguous ones
+    local pw=""
+    while (( ${#pw} < 24 )); do
+        pw+=$(LC_ALL=C tr -dc 'A-HJ-NP-Za-km-z2-9' < /dev/urandom | head -c 24 || true)
+    done
+    printf '%s' "${pw:0:24}"
+}
+
+hand_over_secret() {   # hand_over_secret LABEL VALUE PRINT(0|1)
+    if (( $3 )); then
+        printf '%s: %s\n' "$1" "$2"
+    else
+        printf '%s: ' "$1" >&2
+        clipboard_copy "$2"
+    fi
+}
+
+cmd_share() {
+    local out="" print=0 opt host hn user port key jump dest pw
+    local OPTIND=1
+    while getopts ":o:ph" opt; do
+        case $opt in
+            o) out=$(expand_tilde "$OPTARG") ;;
+            p) print=1 ;;
+            h) share_usage; exit 0 ;;
+            :) die "share: option -$OPTARG needs an argument" ;;
+            *) die "share: unknown option -$OPTARG" ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+    (( $# == 1 )) || die "share: give one host (see '$PROG share -h')"
+    host=$1
+    [[ $ssh_config == none ]] || collect_ssh_hosts "$ssh_config"
+    [[ -n ${ssh_seen_hosts[$host]:-} ]] || die "share: unknown host '$host'"
+
+    hn=${ssh_opt[$host|hostname]:-$host}
+    user=${ssh_opt[$host|user]:-}
+    port=${ssh_opt[$host|port]:-}
+    jump=${ssh_opt[$host|proxyjump]:-}
+    key=${ssh_opt[$host|identityfile]:-}
+    [[ -n $key ]] && key=$(expand_tilde "$key")
+    dest=$hn
+    [[ -n $user ]] && dest=$user@$hn
+    local -a ssh_args=()
+    [[ -n $port && $port != 22 ]] && ssh_args+=(-p "$port")
+    if [[ -n $jump ]]; then
+        warn "$host goes through ProxyJump '$jump': the recipient needs access to it too"
+        ssh_args+=(-J "$jump")
+    fi
+
+    if [[ -z $key ]]; then
+        printf 'Command for %s:\n  ssh%s %s\n' "$host" "$(quote_args "${ssh_args[@]}")" "$dest"
+        if [[ -n ${ssh_keyring[$host]:-} ]]; then
+            keyring_require
+            pw=$(keyring_lookup "$host") && [[ -n $pw ]] ||
+                die "no password stored for '$host' (store it with: $PROG pass -e $host)"
+            hand_over_secret "Password" "$pw" "$print"
+            printf 'Send the command and the password through different channels.\n' >&2
+        else
+            printf '(no key or stored password for %s: share the password yourself, if any)\n' "$host" >&2
+        fi
+        return 0
+    fi
+
+    # Key login: encrypted archive with the key and connect.sh.
+    [[ -f $key ]] || die "share: key not found: $(tilde_path "$key")"
+    command -v 7z >/dev/null || die "7z not found; install it with: sudo apt install 7zip"
+    out=${out:-$HOME/share-$host-$(date +%Y%m%d).7z}
+    [[ -e $out ]] && die "share: $out already exists; choose another name with -o"
+
+    local k other=()
+    for k in "${!ssh_opt[@]}"; do
+        [[ $k == *"|identityfile" && ${k%|*} != "$host" ]] || continue
+        [[ $(expand_tilde "${ssh_opt[$k]}") == "$key" ]] && other+=("${k%|*}")
+    done
+    if (( ${#other[@]} > 0 )); then
+        warn "this key also opens ${#other[@]} other host(s): $(printf '%s ' "${other[@]}")"
+        confirm "Share it anyway? Whoever gets it can log in to those too." n || die "cancelled"
+    fi
+
+    local name=${key##*/}
+    make_private_tmp
+    mkdir -p "$stage/$host"
+    cp -- "$key" "$stage/$host/$name"
+    chmod 600 "$stage/$host/$name"
+    # shellcheck disable=SC2016  # these lines are written into connect.sh as-is
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '# SSH access to %s. Run: ./connect.sh\n' "$host"
+        printf 'set -euo pipefail\n'
+        printf 'cd "$(dirname "$0")"\n'
+        printf 'chmod 600 %q   # ssh refuses keys that others can read\n' "$name"
+        printf 'exec ssh -i %q -o IdentitiesOnly=yes%s %q "$@"\n' "$name" \
+            "$(quote_args "${ssh_args[@]}")" "$dest"
+    } > "$stage/$host/connect.sh"
+    chmod 755 "$stage/$host/connect.sh"
+    cat > "$stage/$host/README.txt" <<EOF
+SSH access to $host
+
+Linux / macOS:
+    ./connect.sh
+
+Windows (PowerShell with OpenSSH):
+    ssh -i $name -o IdentitiesOnly=yes${ssh_args[*]:+ ${ssh_args[*]}} $dest
+
+Keep the key private and delete it when you no longer need this access.
+EOF
+
+    printf 'Sharing %s:\n  ssh%s %s\n  key %s\n' "$host" "$(quote_args "${ssh_args[@]}")" "$dest" "$(tilde_path "$key")" >&2
+    confirm "Create $(tilde_path "$out")?" y || die "cancelled"
+
+    pw=$(random_password)
+    # 7z reads the password from stdin when -p has no value: never on the command line.
+    ( cd "$stage" && umask 077 &&
+      printf '%s\n%s\n' "$pw" "$pw" | 7z a -t7z -mhe=on -bso0 -bsp0 -p "$out" "$host" >/dev/null ) ||
+        { rm -f -- "$out"; die "share: could not create the archive"; }
+    chmod 600 -- "$out"
+    printf 'Archive: %s (AES-256, file names hidden)\n' "$(tilde_path "$out")" >&2
+    hand_over_secret "Archive password" "$pw" "$print"
+    printf 'Send the archive and the password through different channels.\n' >&2
+}
+
 main() {
     local opt_dir="" list_only=0 no_fzf=0 opt filter="" cmd=""
     case ${1:-} in
-        import|new|pass|backup|restore) cmd=$1; shift ;;
+        import|new|pass|backup|restore|share) cmd=$1; shift ;;
     esac
     while [[ -z $cmd ]] && getopts ":d:alnhV" opt; do
         case $opt in
@@ -1117,15 +1309,19 @@ main() {
     done
     [[ -n $cmd ]] || shift $((OPTIND - 1))
 
-    read_config "${SCRIPT_SELECTOR_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/script-selector/config}"
+    read_config "$(config_path)"
 
-    local explicit_dir=${opt_dir:-${SCRIPT_SELECTOR_DIR:-$cfg_scripts_dir}}
+    local explicit_dir=${opt_dir:-${SSHELF_DIR:-${SCRIPT_SELECTOR_DIR:-$cfg_scripts_dir}}}
     scripts_dir=$(expand_tilde "${explicit_dir:-$HOME/scripts}")
     scripts_dir=${scripts_dir%/}
     ssh_config=$(expand_tilde "${cfg_ssh_config:-$HOME/.ssh/config}")
     read -r -a hide_patterns <<< "$cfg_hide_hosts"
 
-    hosts_file=$(expand_tilde "${cfg_hosts_file:-$HOME/.ssh/config.d/script-selector.conf}")
+    local default_hosts=$HOME/.ssh/config.d/sshelf.conf
+    if [[ ! -e $default_hosts && -e $HOME/.ssh/config.d/script-selector.conf ]]; then
+        default_hosts=$HOME/.ssh/config.d/script-selector.conf   # not migrated yet
+    fi
+    hosts_file=$(expand_tilde "${cfg_hosts_file:-$default_hosts}")
     keys_dir=$(expand_tilde "${cfg_keys_dir:-$HOME/.ssh/keys}")
     keys_dir=${keys_dir%/}
     if [[ -n $cmd ]]; then
@@ -1167,7 +1363,7 @@ main() {
     fi
 
     picked=""
-    if (( ! no_fzf )) && [[ ${SCRIPT_SELECTOR_NO_FZF:-} != 1 && ${cfg_use_fzf:-auto} != never ]] \
+    if (( ! no_fzf )) && [[ ${SSHELF_NO_FZF:-${SCRIPT_SELECTOR_NO_FZF:-}} != 1 && ${cfg_use_fzf:-auto} != never ]] \
         && command -v fzf >/dev/null && [[ -t 0 && -t 1 ]]; then
         pick_fzf
     else

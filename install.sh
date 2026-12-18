@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# install.sh - install Script Selector for the current user (no sudo).
+# install.sh - install sshelf for the current user (no sudo).
 #
 #   ./install.sh               interactive install
 #   ./install.sh --dry-run     show what would be done, change nothing
 #   ./install.sh --uninstall   remove the command (your data is kept)
 #
-# The command is a symlink to menu.sh in this repository, so "git pull"
+# The command is a symlink to sshelf in this repository, so "git pull"
 # updates it. Running the installer again is safe: nothing is duplicated.
 
 set -euo pipefail
@@ -14,12 +14,16 @@ set -euo pipefail
 readonly PROG=${0##*/}
 REPO_DIR=$(cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")" && pwd)
 readonly REPO_DIR
-readonly MENU="$REPO_DIR/menu.sh"
-readonly CONFIG_FILE="${SCRIPT_SELECTOR_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/script-selector/config}"
+readonly MENU="$REPO_DIR/sshelf"
+readonly CONFIG_FILE="${SSHELF_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/sshelf/config}"
 readonly BASHRC="$HOME/.bashrc"
-readonly MARK_BEGIN="# >>> script-selector >>>"
-readonly MARK_END="# <<< script-selector <<<"
+readonly MARK_BEGIN="# >>> sshelf >>>"
+readonly MARK_END="# <<< sshelf <<<"
 readonly OLD_NAMES=(ssh-menu.sh ssh-menu menu.sh)
+# Before 3.0 the project was called Script Selector (script-selector, menu.sh).
+readonly LEGACY=script-selector
+readonly LEGACY_MARK_BEGIN="# >>> script-selector >>>"
+readonly LEGACY_MARK_END="# <<< script-selector <<<"
 
 dry_run=0 assume_yes=0 action=install opt_name="" opt_dir=""
 
@@ -27,9 +31,9 @@ usage() {
     cat <<EOF
 Usage: ./$PROG [options]
 
-Install Script Selector as a command for the current user. No sudo needed.
+Install sshelf as a command for the current user. No sudo needed.
 
-  -n NAME       Command name (asked if not given; default ssh-menu).
+  -n NAME       Command name (asked if not given; default sshelf).
   -d DIR        Folder for the command (default ~/.local/bin).
   -y            Accept the default answer to every question.
   --dry-run     Show what would be done; change nothing.
@@ -128,6 +132,88 @@ old_scripts_dir() {
     [[ -n $line ]] && printf '%s' "${line%/}"
 }
 
+# Commands installed before the rename: symlinks to this repo's old menu.sh.
+find_old_links() {
+    local entry f
+    local -a entries
+    local -A seen=()
+    IFS=: read -r -a entries <<< "$PATH"
+    for entry in "${entries[@]}" "$HOME/.local/bin" "$HOME/bin"; do
+        entry=${entry/#\~/$HOME}
+        [[ -d $entry && -z ${seen[$entry]:-} ]] || continue
+        seen[$entry]=1
+        for f in "$entry"/*; do
+            [[ -L $f && $(readlink -- "$f") == "$REPO_DIR/menu.sh" ]] && printf '%s\n' "$f"
+        done
+    done
+    return 0
+}
+
+# Move settings saved under the old name to the new one. Each step asks first.
+migrate_legacy() {
+    local old_cfg_dir=${XDG_CONFIG_HOME:-$HOME/.config}/$LEGACY
+    local new_cfg_dir old_hosts=$HOME/.ssh/config.d/$LEGACY.conf new_hosts=$HOME/.ssh/config.d/sshelf.conf
+    local f stamp host pw n=0
+    local -a files=() hosts=()
+    new_cfg_dir=$(dirname -- "$CONFIG_FILE")
+    stamp=$(date +%Y%m%d-%H%M%S)
+
+    if [[ -d $old_cfg_dir && -z ${SSHELF_CONFIG:-} ]]; then
+        if [[ -e $new_cfg_dir ]]; then
+            warn "both $(tilde "$old_cfg_dir") and $(tilde "$new_cfg_dir") exist; keeping both, using the new one"
+        elif confirm "Move the old config folder $(tilde "$old_cfg_dir") to $(tilde "$new_cfg_dir")?" y; then
+            do_run mv -- "$old_cfg_dir" "$new_cfg_dir"
+            if [[ -f $CONFIG_FILE ]]; then
+                do_run sed -i "s#config\.d/$LEGACY\.conf#config.d/sshelf.conf#g" "$CONFIG_FILE"
+            fi
+        fi
+    fi
+
+    if [[ -f $old_hosts && ! -e $new_hosts ]] &&
+        confirm "Rename $(tilde "$old_hosts") to sshelf.conf (and its Include line)?" y; then
+        do_run mv -- "$old_hosts" "$new_hosts"
+        if [[ -f $HOME/.ssh/config ]] && grep -q "config\.d/$LEGACY\.conf" "$HOME/.ssh/config"; then
+            do_run cp -p -- "$HOME/.ssh/config" "$HOME/.ssh/config.bak-$stamp"
+            do_run sed -i "s#config\.d/$LEGACY\.conf#config.d/sshelf.conf#g" "$HOME/.ssh/config"
+        fi
+    fi
+
+    mapfile -t files < <(grep -lsxF "    # $LEGACY: keyring" "$HOME/.ssh/config" "$HOME"/.ssh/config.d/* 2>/dev/null || true)
+    if (( ${#files[@]} > 0 )) && confirm "Update the keyring marker in ${#files[@]} ssh config file(s)?" y; then
+        for f in "${files[@]}"; do
+            do_run sed -i "s/^    # $LEGACY: keyring\$/    # sshelf: keyring/" "$f"
+        done
+    fi
+
+    if command -v secret-tool >/dev/null; then
+        mapfile -t hosts < <(secret-tool search --all service "$LEGACY" 2>&1 |
+                             sed -n 's/^attribute\.host = //p' | sort -u)
+    fi
+    if (( ${#hosts[@]} > 0 )) && confirm "Move ${#hosts[@]} keyring password(s) to the new name?" y; then
+        for host in "${hosts[@]}"; do
+            if (( dry_run )); then say "  [dry-run] keyring: move $host"; continue; fi
+            pw=$(secret-tool lookup service "$LEGACY" host "$host") || continue
+            if [[ -z $(secret-tool lookup service sshelf host "$host" 2>/dev/null) ]]; then
+                printf '%s' "$pw" | secret-tool store --label="sshelf: $host" service sshelf host "$host"
+            fi
+            if [[ $(secret-tool lookup service sshelf host "$host") == "$pw" ]]; then
+                secret-tool clear service "$LEGACY" host "$host"
+                n=$((n + 1))
+            else
+                warn "keyring: kept the old entry for $host (the new one differs)"
+            fi
+        done
+        (( dry_run )) || say "Moved $n password(s)."
+    fi
+
+    if [[ -f $BASHRC ]] && grep -qxF "$LEGACY_MARK_BEGIN" "$BASHRC" &&
+        confirm "Rename the PATH block in ~/.bashrc to the new name?" y; then
+        do_run cp -p -- "$BASHRC" "$BASHRC.bak-$stamp"
+        do_run sed -i "s/^$LEGACY_MARK_BEGIN\$/$MARK_BEGIN/; s/^$LEGACY_MARK_END\$/$MARK_END/" "$BASHRC"
+    fi
+    return 0
+}
+
 check_dependencies() {
     local cmd missing=() optional=()
     (( BASH_VERSINFO[0] >= 4 )) || die "bash 4 or newer is required (found $BASH_VERSION)"
@@ -209,11 +295,11 @@ write_config() {
     fi
     ( umask 077; mkdir -p -- "$(dirname -- "$CONFIG_FILE")" )
     cat > "$CONFIG_FILE" <<EOF
-# Script Selector settings (KEY=value; read as data, never executed).
+# sshelf settings (KEY=value; read as data, never executed).
 $dir_line
 # SSH_CONFIG=~/.ssh/config
 # USE_FZF=auto
-# HOSTS_FILE=~/.ssh/config.d/script-selector.conf
+# HOSTS_FILE=~/.ssh/config.d/sshelf.conf
 # KEYS_DIR=~/.ssh/keys
 # HIDE_HOSTS=github.com* gitlab.com*
 EOF
@@ -223,9 +309,12 @@ EOF
 do_install() {
     local -a old=()
     local f name dir target rescued="" stamp
-    [[ -f $MENU ]] || die "menu.sh not found next to $PROG"
+    [[ -f $MENU ]] || die "sshelf not found next to $PROG"
     check_dependencies
 
+    migrate_legacy
+    local -a old_links=()
+    mapfile -t old_links < <(find_old_links)
     mapfile -t old < <(find_old_copies)
     for f in "${old[@]}"; do
         say "Found an old copy of the menu: $(tilde "$f")"
@@ -238,7 +327,7 @@ do_install() {
     # Defaults follow the old copy, so the command you are used to keeps working.
     name=$opt_name dir=$opt_dir
     if [[ -z $name ]]; then
-        local default_name=ssh-menu
+        local default_name=sshelf
         (( ${#old[@]} > 0 )) && default_name=${old[0]##*/}
         ask name "Command name" "$default_name"
     fi
@@ -255,7 +344,9 @@ do_install() {
     if points_to_us "$target"; then
         say "Already installed: $(tilde "$target") -> $(tilde "$MENU")"
     else
-        if [[ -e $target || -L $target ]]; then
+        if [[ -L $target && $(readlink -- "$target") == "$REPO_DIR/menu.sh" ]]; then
+            do_run rm -- "$target"            # our own link from before the rename
+        elif [[ -e $target || -L $target ]]; then
             say "$(tilde "$target") already exists and is not this installation."
             stamp=$(date +%Y%m%d-%H%M%S)
             confirm "Replace it? It is kept as $(tilde "$target").bak-$stamp" y ||
@@ -266,6 +357,14 @@ do_install() {
         do_run ln -s -- "$MENU" "$target"
         (( dry_run )) || say "Installed: $(tilde "$target") -> $(tilde "$MENU")"
     fi
+
+    # Commands from before the rename point to menu.sh, which no longer exists.
+    for f in "${old_links[@]}"; do
+        [[ $f == "$target" ]] && continue
+        if confirm "Remove the old command $(tilde "$f") (it pointed to menu.sh, now sshelf)?" y; then
+            do_run rm -- "$f"
+        fi
+    done
 
     # Old copies under another name would keep running the outdated script.
     for f in "${old[@]}"; do
@@ -311,10 +410,13 @@ do_uninstall() {
     done
     (( removed )) || say "No installed command found."
 
+    if [[ -f $BASHRC ]] && grep -qxF "$LEGACY_MARK_BEGIN" "$BASHRC"; then
+        do_run sed -i "/^$LEGACY_MARK_BEGIN\$/,/^$LEGACY_MARK_END\$/d" "$BASHRC"
+    fi
     if [[ -f $BASHRC ]] && grep -qxF "$MARK_BEGIN" "$BASHRC"; then
         say "Removing the PATH lines from ~/.bashrc (backup: ~/.bashrc.bak)"
         if (( dry_run )); then
-            say "  [dry-run] delete the script-selector block from ~/.bashrc"
+            say "  [dry-run] delete the sshelf block from ~/.bashrc"
         else
             cp -p -- "$BASHRC" "$BASHRC.bak"
             sed -i "/^$MARK_BEGIN\$/,/^$MARK_END\$/d" "$BASHRC"

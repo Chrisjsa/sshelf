@@ -1,13 +1,13 @@
 #!/usr/bin/env bats
-# Tests for menu.sh. Everything runs against a throwaway HOME: no real
+# Tests for sshelf. Everything runs against a throwaway HOME: no real
 # scripts or SSH config are read. A fake `ssh` on PATH records its arguments.
 
-MENU="$BATS_TEST_DIRNAME/../menu.sh"
+MENU="$BATS_TEST_DIRNAME/../sshelf"
 
 setup() {
     export HOME="$BATS_TEST_TMPDIR/home"
     export XDG_CONFIG_HOME="$HOME/.config"
-    unset SCRIPT_SELECTOR_DIR SCRIPT_SELECTOR_CONFIG SCRIPT_SELECTOR_NO_FZF
+    unset SSHELF_DIR SSHELF_CONFIG SSHELF_NO_FZF
     mkdir -p "$HOME/scripts/prod" "$HOME/scripts/qa" "$HOME/scripts/.hidden" \
              "$HOME/.ssh" "$HOME/bin"
 
@@ -48,8 +48,8 @@ ssh/lab-01" ]
 }
 
 @test "numbering is contiguous and the menu does not list itself" {
-    cp "$MENU" "$HOME/scripts/menu.sh"
-    run bash -c "printf 'q\n' | '$HOME/scripts/menu.sh' -n"
+    cp "$MENU" "$HOME/scripts/sshelf"
+    run bash -c "printf 'q\n' | '$HOME/scripts/sshelf' -n"
     [ "$status" -eq 0 ]
     [[ "$output" == *"1) backup"* ]]
     [[ "$output" == *"6) ssh/lab-01"* ]]
@@ -112,24 +112,24 @@ ssh/lab-01" ]
 @test "directory priority: -d over env over config file" {
     mkdir -p "$HOME/a" "$HOME/b" "$HOME/c"
     touch "$HOME/a/from-flag.sh" "$HOME/b/from-env.sh" "$HOME/c/from-config.sh"
-    mkdir -p "$XDG_CONFIG_HOME/script-selector"
+    mkdir -p "$XDG_CONFIG_HOME/sshelf"
     printf '# comment\nSCRIPTS_DIR = "~/c"  # trailing\nSSH_CONFIG=none\n' \
-        > "$XDG_CONFIG_HOME/script-selector/config"
+        > "$XDG_CONFIG_HOME/sshelf/config"
 
     run "$MENU" -l
     [ "$output" = "from-config" ]
 
-    SCRIPT_SELECTOR_DIR="$HOME/b" run "$MENU" -l
+    SSHELF_DIR="$HOME/b" run "$MENU" -l
     [ "$output" = "from-env" ]
 
-    SCRIPT_SELECTOR_DIR="$HOME/b" run "$MENU" -l -d "$HOME/a"
+    SSHELF_DIR="$HOME/b" run "$MENU" -l -d "$HOME/a"
     [ "$output" = "from-flag" ]
 }
 
 @test "config file is read as data, never executed" {
-    mkdir -p "$XDG_CONFIG_HOME/script-selector"
+    mkdir -p "$XDG_CONFIG_HOME/sshelf"
     printf 'touch %s/marker1\nSCRIPTS_DIR=$(touch %s/marker2)\n' "$HOME" "$HOME" \
-        > "$XDG_CONFIG_HOME/script-selector/config"
+        > "$XDG_CONFIG_HOME/sshelf/config"
     run "$MENU" -l
     [ ! -e "$HOME/marker1" ]
     [ ! -e "$HOME/marker2" ]
@@ -246,7 +246,7 @@ Host app-01 app-02
     [ "$status" -eq 1 ]
     [[ "$output" == *"already exists"* ]]
 
-    SCRIPT_SELECTOR_DIR="$HOME/empty" run "$MENU" -l -d "$HOME/scripts" ssh/
+    SSHELF_DIR="$HOME/empty" run "$MENU" -l -d "$HOME/scripts" ssh/
     [[ "$output" == *"ssh/app-01"* ]]
     [[ "$output" == *"ssh/prod-db"* ]]
 }
@@ -300,7 +300,7 @@ fake_private_key() {
     run bash -c "printf 'qa-shop\n192.0.2.50\nops\n2222\n3\ns3cret\ns3cret\ny\ny\n' | '$MENU' new"
     [ "$status" -eq 0 ]
     [[ "$output" != *"s3cret"* ]]
-    conf="$HOME/.ssh/config.d/script-selector.conf"
+    conf="$HOME/.ssh/config.d/sshelf.conf"
     [ "$(stat -c %a "$conf")" = "600" ]
     [ "$(cat "$conf")" = "
 Host qa-shop
@@ -308,9 +308,9 @@ Host qa-shop
     User ops
     Port 2222
     PreferredAuthentications password,keyboard-interactive
-    # script-selector: keyring" ]
+    # sshelf: keyring" ]
     [ "$(cat "$HOME/.keyring/qa-shop")" = "s3cret" ]
-    [ "$(head -1 "$HOME/.ssh/config")" = "Include config.d/script-selector.conf" ]
+    [ "$(head -1 "$HOME/.ssh/config")" = "Include config.d/sshelf.conf" ]
     ls "$HOME"/.ssh/config.bak-* >/dev/null
 
     run "$MENU" qa-shop
@@ -325,13 +325,13 @@ Host qa-shop
     [ ! -e "$HOME/Downloads/client-x.pem" ]
     [ "$(stat -c %a "$HOME/.ssh/keys/client-x.pem")" = "600" ]
     [ "$(stat -c %a "$HOME/.ssh/keys")" = "700" ]
-    [ "$(cat "$HOME/.ssh/config.d/script-selector.conf")" = "
+    [ "$(cat "$HOME/.ssh/config.d/sshelf.conf")" = "
 Host client-x
     HostName client.example.test
     User deploy
     IdentityFile ~/.ssh/keys/client-x.pem
     IdentitiesOnly yes" ]
-    [[ "$output" == *"Include config.d/script-selector.conf"* ]]
+    [[ "$output" == *"Include config.d/sshelf.conf"* ]]
 }
 
 @test "new rejects a file that is not a private key" {
@@ -347,14 +347,14 @@ Host client-x
     fake_private_key "$HOME/.ssh/keys/team-a.pem"
     mkdir -p "$HOME/.ssh/config.d"
     printf 'Host app-01\n    HostName 192.0.2.11\nHost app-02\n    HostName 192.0.2.12\n\nHost app-01 app-02\n    IdentityFile ~/.ssh/keys/team-a.pem\n    IdentitiesOnly yes\n' \
-        > "$HOME/.ssh/config.d/script-selector.conf"
+        > "$HOME/.ssh/config.d/sshelf.conf"
     printf 'Include config.d/*.conf\n' > "$HOME/.ssh/config"
     run bash -c "printf 'app-03\n192.0.2.13\n\n\n1\n1\ny\n' | '$MENU' new"
     [ "$status" -eq 0 ]
     [[ "$output" == *"~/.ssh/keys/team-a.pem  (used by 2 host(s))"* ]]
     [[ "$output" == *"joined the shared block"* ]]
-    grep -qx 'Host app-01 app-02 app-03' "$HOME/.ssh/config.d/script-selector.conf"
-    [ "$(grep -c IdentityFile "$HOME/.ssh/config.d/script-selector.conf")" = "1" ]
+    grep -qx 'Host app-01 app-02 app-03' "$HOME/.ssh/config.d/sshelf.conf"
+    [ "$(grep -c IdentityFile "$HOME/.ssh/config.d/sshelf.conf")" = "1" ]
 }
 
 @test "new re-prompts for a name that already exists and changes nothing if cancelled" {
@@ -365,7 +365,7 @@ Host client-x
     [[ "$output" == *"'bastion' already exists"* ]]
     [[ "$output" == *"nothing was changed"* ]]
     [ -e "$HOME/Downloads/k.pem" ]
-    [ ! -e "$HOME/.ssh/config.d/script-selector.conf" ]
+    [ ! -e "$HOME/.ssh/config.d/sshelf.conf" ]
 }
 
 @test "pass -e stores a password and marks an imported host" {
@@ -375,7 +375,7 @@ Host client-x
     printf 'Include config.d/*.conf\n' > "$HOME/.ssh/config"
     run bash -c "printf 'pw-1\npw-1\n' | '$MENU' pass -e legacy"
     [ "$status" -eq 0 ]
-    [ "$(sed -n 2p "$HOME/.ssh/config.d/access.conf")" = "    # script-selector: keyring" ]
+    [ "$(sed -n 2p "$HOME/.ssh/config.d/access.conf")" = "    # sshelf: keyring" ]
     [ -e "$HOME/.ssh/config.d/access.conf.bak" ]
 
     run "$MENU" legacy
@@ -386,7 +386,7 @@ Host client-x
     fake_keyring_tools
     mkdir -p "$HOME/.keyring"
     printf 'pw-2' > "$HOME/.keyring/lab-01"
-    SCRIPT_SELECTOR_CLIP_SECONDS=1 run "$MENU" pass lab-01
+    SSHELF_CLIP_SECONDS=1 run "$MENU" pass lab-01
     [ "$status" -eq 0 ]
     [ "$(cat "$HOME/.clip")" = "pw-2" ]
     [[ "$output" != *"pw-2"* ]]
@@ -413,7 +413,7 @@ Host client-x
 
 @test "a keyring host without a stored password falls back to plain ssh" {
     fake_keyring_tools
-    printf 'Host qa-old\n    # script-selector: keyring\n' >> "$HOME/.ssh/config"
+    printf 'Host qa-old\n    # sshelf: keyring\n' >> "$HOME/.ssh/config"
     run "$MENU" qa-old
     [[ "$output" == *"no password stored for 'qa-old'"* ]]
     [[ "$output" == *"ssh -- qa-old" ]]
@@ -430,8 +430,8 @@ Host client-x
 
 @test "HIDE_HOSTS keeps matching hosts out of the menu; -a shows them" {
     printf 'Host github.com-work gitlab.com\n    HostName github.com\n' >> "$HOME/.ssh/config"
-    mkdir -p "$XDG_CONFIG_HOME/script-selector"
-    printf 'HIDE_HOSTS=github.com* gitlab.com  jump.*\n' > "$XDG_CONFIG_HOME/script-selector/config"
+    mkdir -p "$XDG_CONFIG_HOME/sshelf"
+    printf 'HIDE_HOSTS=github.com* gitlab.com  jump.*\n' > "$XDG_CONFIG_HOME/sshelf/config"
     run "$MENU" -l ssh/
     [ "$output" = "ssh/bastion
 ssh/lab-01" ]
@@ -441,8 +441,140 @@ ssh/lab-01" ]
 }
 
 @test "hidden hosts still count as existing for new" {
-    mkdir -p "$XDG_CONFIG_HOME/script-selector"
-    printf 'HIDE_HOSTS=bastion\n' > "$XDG_CONFIG_HOME/script-selector/config"
+    mkdir -p "$XDG_CONFIG_HOME/sshelf"
+    printf 'HIDE_HOSTS=bastion\n' > "$XDG_CONFIG_HOME/sshelf/config"
     run bash -c "printf 'bastion\n' | '$MENU' new"
     [[ "$output" == *"'bastion' already exists"* ]]
+}
+
+# --- share -----------------------------------------------------------------
+
+share_setup() {
+    fake_keyring_tools
+    fake_private_key "$HOME/.ssh/keys/team-a.pem"
+    fake_private_key "$HOME/.ssh/keys/solo.pem"
+    cat >> "$HOME/.ssh/config" <<'CFG'
+
+Host qa-shop
+    HostName 192.0.2.50
+    User ops
+    Port 2222
+    # sshelf: keyring
+
+Host db
+    HostName db.example.test
+    User admin
+    Port 2200
+    IdentityFile ~/.ssh/keys/solo.pem
+
+Host app-01 app-02
+    User deploy
+    IdentityFile ~/.ssh/keys/team-a.pem
+
+Host app-01
+    HostName 192.0.2.11
+    ProxyJump bastion
+CFG
+    mkdir -p "$HOME/.keyring"
+    printf 's3cret' > "$HOME/.keyring/qa-shop"
+}
+
+@test "share of a keyring host prints the command and hands over the password" {
+    share_setup
+    run "$MENU" share -p qa-shop
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ssh -p 2222 ops@192.0.2.50"* ]]
+    [[ "$output" == *"Password: s3cret"* ]]
+
+    run "$MENU" share qa-shop
+    [[ "$output" != *"s3cret"* ]]
+    [ "$(cat "$HOME/.clip")" = "s3cret" ]
+}
+
+@test "share of a host without key or stored password prints only the command" {
+    share_setup
+    run "$MENU" share lab-01
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"  ssh 192.0.2.10"* ]]
+    [[ "$output" != *"''"* ]]
+    [[ "$output" == *"share the password yourself"* ]]
+}
+
+@test "share of an unknown host fails" {
+    run "$MENU" share nope
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"unknown host 'nope'"* ]]
+}
+
+@test "share of a key host: encrypted 7z with the key and a working connect.sh" {
+    command -v 7z >/dev/null || skip "7z not installed"
+    share_setup
+    run bash -c "printf 'y\n' | '$MENU' share -p -o '$BATS_TEST_TMPDIR/db.7z' db"
+    [ "$status" -eq 0 ]
+    [ "$(stat -c %a "$BATS_TEST_TMPDIR/db.7z")" = "600" ]
+    pw=$(sed -n 's/^Archive password: //p' <<< "$output")
+    [ ${#pw} -eq 24 ]
+
+    # file names are hidden without the password
+    run 7z l -pwrong "$BATS_TEST_TMPDIR/db.7z"
+    [ "$status" -ne 0 ]
+
+    mkdir "$BATS_TEST_TMPDIR/x"
+    7z x -p"$pw" -o"$BATS_TEST_TMPDIR/x" "$BATS_TEST_TMPDIR/db.7z" >/dev/null
+    d="$BATS_TEST_TMPDIR/x/db"
+    cmp "$d/solo.pem" "$HOME/.ssh/keys/solo.pem"
+    grep -q 'ssh -i solo.pem -o IdentitiesOnly=yes -p 2200 admin@db.example.test' "$d/README.txt"
+    chmod 644 "$d/solo.pem"            # as after a careless unzip
+    run "$d/connect.sh"
+    [ "$output" = "ssh -i solo.pem -o IdentitiesOnly=yes -p 2200 admin@db.example.test" ]
+    [ "$(stat -c %a "$d/solo.pem")" = "600" ]
+}
+
+@test "share warns when the key opens other hosts, and stops if you say no" {
+    command -v 7z >/dev/null || skip "7z not installed"
+    share_setup
+    run bash -c "printf 'n\n' | '$MENU' share -o '$BATS_TEST_TMPDIR/a.7z' app-02"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"this key also opens 1 other host(s): app-01"* ]]
+    [ ! -e "$BATS_TEST_TMPDIR/a.7z" ]
+}
+
+@test "share keeps ProxyJump and warns about it" {
+    command -v 7z >/dev/null || skip "7z not installed"
+    share_setup
+    run bash -c "printf 'y\ny\n' | '$MENU' share -p -o '$BATS_TEST_TMPDIR/b.7z' app-01"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ProxyJump 'bastion'"* ]]
+    [[ "$output" == *"ssh -J bastion deploy@192.0.2.11"* ]]
+}
+
+@test "share never overwrites an existing archive" {
+    command -v 7z >/dev/null || skip "7z not installed"
+    share_setup
+    touch "$BATS_TEST_TMPDIR/db.7z"
+    run "$MENU" share -o "$BATS_TEST_TMPDIR/db.7z" db
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already exists"* ]]
+}
+
+# --- settings from before the rename (Script Selector) ---------------------
+
+@test "a not-yet-migrated setup keeps working: old config, hosts file and marker" {
+    fake_keyring_tools
+    mkdir -p "$XDG_CONFIG_HOME/script-selector" "$HOME/.ssh/config.d"
+    printf 'SSH_CONFIG=~/.ssh/legacy-config\n' > "$XDG_CONFIG_HOME/script-selector/config"
+    printf 'Include config.d/script-selector.conf\n' > "$HOME/.ssh/legacy-config"
+    printf 'Host old-qa\n    HostName 192.0.2.60\n    # script-selector: keyring\n' \
+        > "$HOME/.ssh/config.d/script-selector.conf"
+    mkdir -p "$HOME/.keyring"
+    printf 'pw-old' > "$HOME/.keyring/old-qa"
+    run "$MENU" -l ssh/
+    [ "$output" = "ssh/old-qa" ]
+    run "$MENU" old-qa
+    [[ "$output" == *"SSHPASS=pw-old" ]]
+}
+
+@test "old environment variable names still work" {
+    SCRIPT_SELECTOR_DIR="$HOME/scripts/qa" run "$MENU" -l
+    [ "${lines[0]}" = "api" ]
 }

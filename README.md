@@ -1,16 +1,17 @@
-# Script Selector
+# sshelf
 
-[![CI](https://github.com/Chrisjsa/Script_Selector/actions/workflows/ci.yml/badge.svg)](https://github.com/Chrisjsa/Script_Selector/actions/workflows/ci.yml)
+[![CI](https://github.com/Chrisjsa/sshelf/actions/workflows/ci.yml/badge.svg)](https://github.com/Chrisjsa/sshelf/actions/workflows/ci.yml)
 
-A small Bash launcher that puts your shell scripts and your SSH hosts in one menu.
-Pick an entry and it runs the script or opens the SSH session.
+Your SSH accesses on one shelf: a small Bash launcher that puts your shell scripts and your SSH
+hosts in one menu. Pick an entry and it runs the script or opens the SSH session.
 
 - Lists every `*.sh` under a scripts folder. Subfolders work as groups (`prod/web`, `qa/api`).
 - Adds every concrete `Host` from `~/.ssh/config` (and its `Include` files) under the `ssh/` group.
-- Adds new SSH accesses step by step with `menu.sh new`: existing key, new `.pem`, or a password kept in the desktop keyring.
-- Recovers a stored password with `menu.sh pass` (copied to the clipboard, cleared after 30 s).
-- Converts one-line access scripts into `~/.ssh/config` entries with `menu.sh import`.
-- Moves all your accesses to a new computer in one encrypted file with `menu.sh backup` / `restore`.
+- Adds new SSH accesses step by step with `sshelf new`: existing key, new `.pem`, or a password kept in the desktop keyring.
+- Recovers a stored password with `sshelf pass` (copied to the clipboard, cleared after 30 s).
+- Converts one-line access scripts into `~/.ssh/config` entries with `sshelf import`.
+- Hands an access to someone else with `sshelf share`: an encrypted bundle for key logins, the command plus password for keyring logins.
+- Moves all your accesses to a new computer in one encrypted file with `sshelf backup` / `restore`.
 - Uses [fzf](https://github.com/junegunn/fzf) when it is installed, a numbered menu otherwise.
 - Reads its settings from a flag, an environment variable or a config file. You never edit the script.
 - Passes `shellcheck` and has a [bats](https://github.com/bats-core/bats-core) test suite.
@@ -19,14 +20,14 @@ Requires Bash 4+ and GNU coreutils/findutils (any modern Linux). Password logins
 `sshpass`, `secret-tool` and a clipboard tool:
 
 ```bash
-sudo apt install sshpass libsecret-tools wl-clipboard   # xclip instead of wl-clipboard on X11
+sudo apt install sshpass libsecret-tools wl-clipboard 7zip   # xclip instead of wl-clipboard on X11
 ```
 
 ## Install
 
 ```bash
-git clone https://github.com/Chrisjsa/Script_Selector.git
-cd Script_Selector
+git clone https://github.com/Chrisjsa/sshelf.git
+cd sshelf
 ./install.sh --dry-run   # optional: see what it would do
 ./install.sh
 ```
@@ -34,11 +35,15 @@ cd Script_Selector
 The installer needs no sudo, and running it again is safe. It:
 
 - checks dependencies and prints the `apt install` line for the optional ones it cannot find;
-- asks for the command name (default `ssh-menu`) and folder (default `~/.local/bin`);
-- installs a **symlink** to `menu.sh`, so `git pull` updates the command;
+- asks for the command name (default `sshelf`) and folder (default `~/.local/bin`);
+- installs a **symlink** to `sshelf`, so `git pull` updates the command;
 - finds an old copy of the menu with a hardcoded folder, backs it up (`.bak-<date>`), and moves that
   folder into the config file;
 - adds the folder to `PATH` in `~/.bashrc` (in a marked block) only if it is missing and you agree.
+
+Coming from **Script Selector** (the former name)? `./install.sh` finds the old setup (config folder,
+hosts file, keyring entries, `menu.sh` command links, `~/.bashrc` block) and moves it to the new names
+after asking. Until then, `sshelf` keeps reading the old locations.
 
 `./install.sh --uninstall` removes the command and the `PATH` block, and offers to restore a backed-up
 old copy. Your config, ssh entries, keys and keyring passwords are left in place.
@@ -48,18 +53,18 @@ old copy. Your config, ssh entries, keys and keyring passwords are left in place
 The scripts folder is chosen in this order, first match wins:
 
 1. `-d DIR` on the command line
-2. `$SCRIPT_SELECTOR_DIR`
+2. `$SSHELF_DIR`
 3. `SCRIPTS_DIR` in the config file
 4. `~/scripts`
 
-The config file lives at `~/.config/script-selector/config` (or `$SCRIPT_SELECTOR_CONFIG`).
+The config file lives at `~/.config/sshelf/config` (or `$SSHELF_CONFIG`).
 It is read as plain `KEY=value` lines and is never executed:
 
 ```ini
 SCRIPTS_DIR=~/scripts       # folder with your *.sh scripts
 SSH_CONFIG=~/.ssh/config    # "none" hides SSH hosts
 USE_FZF=auto                # auto | never
-HOSTS_FILE=~/.ssh/config.d/script-selector.conf   # where "new" writes
+HOSTS_FILE=~/.ssh/config.d/sshelf.conf   # where "new" writes
 KEYS_DIR=~/.ssh/keys        # where "new" keeps key files
 HIDE_HOSTS=github.com* gitlab.com*   # hosts kept out of the menu (globs); -a shows them
 ```
@@ -69,10 +74,10 @@ Host patterns such as `Host *` or `Host db-??` are skipped. `Include` directives
 ## Usage
 
 ```text
-menu.sh [-d DIR] [-l] [-n] [FILTER]
-menu.sh new
-menu.sh pass [-p | -e | -r] HOST
-menu.sh import [-o FILE] [-k KEYS_DIR] [DIR]
+sshelf [-d DIR] [-l] [-n] [FILTER]
+sshelf new
+sshelf pass [-p | -e | -r] HOST
+sshelf import [-o FILE] [-k KEYS_DIR] [DIR]
 
   FILTER   an exact name runs it directly; anything else filters the menu
   -l       list entries and exit
@@ -101,7 +106,7 @@ Host lab-01
 ```
 
 ```console
-$ menu.sh -n
+$ sshelf -n
 1) backup
 2) prod/db-tunnel
 3) prod/web
@@ -110,16 +115,16 @@ $ menu.sh -n
 6) ssh/lab-01
 Select [1-6] or q to quit: 5
 
-$ menu.sh prod          # only the prod group
-$ menu.sh lab-01        # exact name: runs `ssh lab-01` straight away
+$ sshelf prod          # only the prod group
+$ sshelf lab-01        # exact name: runs `ssh lab-01` straight away
 ```
 
 Scripts run with `bash`, from the scripts folder as the working directory.
 
-## Add an access: `menu.sh new`
+## Add an access: `sshelf new`
 
 ```console
-$ menu.sh new
+$ sshelf new
 Name for this access (e.g. qa-shop): qa-shop
 IP or hostname: 192.0.2.50
 User (empty: your local user): ops
@@ -141,19 +146,19 @@ It shows a summary and writes nothing until you confirm. Then:
 - **New `.pem`**: checks it is a private key, moves it to `~/.ssh/keys` with mode `600` (so no copy
   stays in Downloads), and offers to add a passphrase.
 - **Password**: stored in the desktop keyring (GNOME Keyring / libsecret), never in a file. The
-  entry gets a `# script-selector: keyring` marker. The menu then logs in through `sshpass`, passing
+  entry gets a `# sshelf: keyring` marker. The menu then logs in through `sshpass`, passing
   the password in an environment variable, so it never appears on a command line or in `ps`.
   A plain `ssh qa-shop` still works, but it asks for the password.
 - If `~/.ssh/config` does not include `HOSTS_FILE` yet, it offers to add the `Include` line at the top
   and keeps a backup.
 
-## Stored passwords: `menu.sh pass`
+## Stored passwords: `sshelf pass`
 
 ```bash
-menu.sh pass qa-shop      # copy to the clipboard, cleared after 30 s
-menu.sh pass -p qa-shop   # print it
-menu.sh pass -e legacy    # store or replace it, and mark the host for the menu
-menu.sh pass -r qa-shop   # remove it
+sshelf pass qa-shop      # copy to the clipboard, cleared after 30 s
+sshelf pass -p qa-shop   # print it
+sshelf pass -e legacy    # store or replace it, and mark the host for the menu
+sshelf pass -r qa-shop   # remove it
 ```
 
 `pass -e` is also how you move an imported `sshpass` host to the keyring.
@@ -164,8 +169,8 @@ If you keep one script per host (`ssh -i key.pem user@host -p 2222`), `import` t
 into `Host` entries. ssh, scp, rsync and your editor can all use those, and the menu lists them.
 
 ```console
-$ menu.sh import ~/access                       # preview only, changes nothing
-$ menu.sh import -o ~/.ssh/config.d/access.conf ~/access
+$ sshelf import ~/access                       # preview only, changes nothing
+$ sshelf import -o ~/.ssh/config.d/access.conf ~/access
 Imported 4 host(s), 1 skipped.
   skipped  tunnel.sh: unsupported option -L
 Written to ~/.ssh/config.d/access.conf (mode 600).
@@ -190,20 +195,42 @@ Host app-01 app-02
 ```
 
 - Hosts that share a key get one common block, so a key rotation is a one-line change.
-- Passwords used with `sshpass` are **never copied**. The host is marked, and `menu.sh pass -e <host>` moves it to the keyring.
+- Passwords used with `sshpass` are **never copied**. The host is marked, and `sshelf pass -e <host>` moves it to the keyring.
 - `-k ~/.ssh/keys` points `IdentityFile` at a new keys folder, once you have moved the keys there.
 - Scripts that do more than connect (tunnels, remote commands, variables) are skipped and listed, never guessed.
 - An existing output file is never overwritten.
 
-## Move to a new computer: `menu.sh backup` / `restore`
+## Share an access: `sshelf share`
+
+```console
+$ sshelf share db
+Sharing db:
+  ssh -p 2200 admin@db.example.test
+  key ~/.ssh/keys/solo.pem
+Create ~/share-db-20261218.7z? [Y/n]
+Archive: ~/share-db-20261218.7z (AES-256, file names hidden)
+Archive password: Copied to the clipboard; it will be cleared in 30s.
+Send the archive and the password through different channels.
+```
+
+- **Key login**: the `.7z` holds the key, a `connect.sh` that sets the key to mode `600` and connects,
+  and a `README.txt` with the equivalent command for Windows. The archive password is random (24
+  characters) and is never passed on a command line.
+- **Shared keys**: if the same key opens other hosts, `share` lists them and asks first. Whoever gets
+  the key can log in to all of them.
+- **Keyring login**: prints the `ssh` command and copies the password to the clipboard (`-p` prints it).
+  The two are shown separately so the password does not end up in the recipient's shell history.
+- `ProxyJump` is kept (`-J`), with a warning that the recipient needs access to the jump host too.
+
+## Move to a new computer: `sshelf backup` / `restore`
 
 ```bash
 # old computer
-menu.sh backup                      # ~/script-selector-backup-<date>.gpg, gpg asks for a passphrase
+sshelf backup                      # ~/sshelf-backup-<date>.gpg, gpg asks for a passphrase
 
 # new computer
-git clone https://github.com/Chrisjsa/Script_Selector.git && cd Script_Selector && ./install.sh
-menu.sh restore ~/script-selector-backup-<date>.gpg
+git clone https://github.com/Chrisjsa/sshelf.git && cd sshelf && ./install.sh
+sshelf restore ~/sshelf-backup-<date>.gpg
 ```
 
 The backup is **one file encrypted with gpg** (AES-256, strengthened passphrase hashing). It holds:
@@ -229,7 +256,7 @@ and the passphrase in your password manager). Never commit the backup to git.
 ## Development
 
 ```bash
-shellcheck menu.sh install.sh
+shellcheck sshelf install.sh
 bats tests/
 ```
 
