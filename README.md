@@ -1,70 +1,98 @@
-# Script Menu for Executing Bash Scripts
+# Script Selector
 
-This repository contains a Bash script that allows you to execute other `.sh` scripts located in the same directory without having to type their names manually. This readme provides instructions to set up and use the script effectively.
+[![CI](https://github.com/Chrisjsa/Script_Selector/actions/workflows/ci.yml/badge.svg)](https://github.com/Chrisjsa/Script_Selector/actions/workflows/ci.yml)
 
-## Features
+A small Bash launcher that puts your shell scripts and your SSH hosts in one menu.
+Pick an entry and it runs the script or opens the SSH session.
 
-- Displays a menu of `.sh` files in the current directory.
-- Allows users to execute a selected script by entering a number.
-- Excludes its own name from the list of scripts.
+- Lists every `*.sh` under a scripts folder. Subfolders work as groups (`prod/web`, `qa/api`).
+- Adds every concrete `Host` from `~/.ssh/config` under the `ssh/` group.
+- Uses [fzf](https://github.com/junegunn/fzf) when it is installed, a numbered menu otherwise.
+- Reads its settings from a flag, an environment variable or a config file. You never edit the script.
+- Passes `shellcheck` and has a [bats](https://github.com/bats-core/bats-core) test suite.
 
-## Getting Started
+Requires Bash 4+ and GNU coreutils/findutils (any modern Linux).
 
-Follow these instructions to set up and run the script:
+## Install
 
-### 1. Clone the Repository
+```bash
+git clone https://github.com/Chrisjsa/Script_Selector.git
+install -m 755 Script_Selector/menu.sh ~/.local/bin/menu.sh
+```
 
-If you haven't already cloned this repository, do so using:
+Any directory on your `PATH` works in place of `~/.local/bin`.
 
-git clone https://github.com/your_username/your_repository.git
+## Configure
 
-cd your_repository
+The scripts folder is chosen in this order, first match wins:
 
-### 2. Edit the script menu.sh
+1. `-d DIR` on the command line
+2. `$SCRIPT_SELECTOR_DIR`
+3. `SCRIPTS_DIR` in the config file
+4. `~/scripts`
 
-SSH_DIRECTORY="/scripts_location/" (Change this is mandatory to use)
+The config file lives at `~/.config/script-selector/config` (or `$SCRIPT_SELECTOR_CONFIG`).
+It is read as plain `KEY=value` lines and is never executed:
 
-SCRIPT_NAME="menu.sh" (Change this is optional)
+```ini
+SCRIPTS_DIR=~/scripts       # folder with your *.sh scripts
+SSH_CONFIG=~/.ssh/config    # "none" hides SSH hosts
+USE_FZF=auto                # auto | never
+```
 
-### 3. Make the Script Executable
-
-Make the script executable with:
-
-chmod +x menu.sh
-
-### 4. Move the Script to a Global Location
-
-To use the script from anywhere, move it to a directory that is included in your `PATH`, such as `~/bin`:
-
-mkdir -p ~/bin
-
-mv menu.sh ~/bin/
-
-### 5. Ensure `~/bin` is in Your PATH
-
-Check if `~/bin` is in your `PATH`:
-
-echo $PATH
-
-If it's not included, add it by editing your shell configuration file (e.g., `~/.bashrc` or `~/.zshrc`):
-
-nano ~/.bashrc
-
-Add the following line at the end of the file:
-
-export PATH="$HOME/bin:$PATH"
-
-After editing the file, save and exit, then apply the changes:
-
-source ~/.bashrc
-
-### 6. Run the Script
-
-Now you can run your script from anywhere in the terminal by typing:
-
-menu.sh
+Host patterns such as `Host *` or `Host db-??` are skipped, and `Include` directives are not followed.
 
 ## Usage
 
-After running `menu.sh`, you will see a list of all `.sh` scripts in the directory. Enter the number corresponding to the script you want to execute, or enter 'q' to quit.
+```text
+menu.sh [-d DIR] [-l] [-n] [FILTER]
 
+  FILTER   an exact name runs it directly; anything else filters the menu
+  -l       list entries and exit
+  -n       numbered menu even if fzf is installed
+```
+
+## Example
+
+```text
+~/scripts/
+├── backup.sh
+├── prod/
+│   ├── web.sh
+│   └── db-tunnel.sh
+└── qa/
+    └── api.sh
+```
+
+```text
+# ~/.ssh/config
+Host bastion
+    HostName bastion.example.test
+Host lab-01
+    HostName 192.0.2.10
+```
+
+```console
+$ menu.sh -n
+1) backup
+2) prod/db-tunnel
+3) prod/web
+4) qa/api
+5) ssh/bastion
+6) ssh/lab-01
+Select [1-6] or q to quit: 5
+
+$ menu.sh prod          # only the prod group
+$ menu.sh lab-01        # exact name: runs `ssh lab-01` straight away
+```
+
+Scripts run with `bash`, from the scripts folder as the working directory.
+
+## Development
+
+```bash
+shellcheck menu.sh
+bats tests/
+```
+
+CI runs both on every push.
