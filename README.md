@@ -25,10 +25,22 @@ sudo apt install sshpass libsecret-tools wl-clipboard   # xclip instead of wl-cl
 
 ```bash
 git clone https://github.com/Chrisjsa/Script_Selector.git
-install -m 755 Script_Selector/menu.sh ~/.local/bin/menu.sh
+cd Script_Selector
+./install.sh --dry-run   # optional: see what it would do
+./install.sh
 ```
 
-Any directory on your `PATH` works in place of `~/.local/bin`.
+The installer needs no sudo, and running it again is safe. It:
+
+- checks dependencies and prints the `apt install` line for the optional ones it cannot find;
+- asks for the command name (default `ssh-menu`) and folder (default `~/.local/bin`);
+- installs a **symlink** to `menu.sh`, so `git pull` updates the command;
+- finds an old copy of the menu with a hardcoded folder, backs it up (`.bak-<date>`), and moves that
+  folder into the config file;
+- adds the folder to `PATH` in `~/.bashrc` (in a marked block) only if it is missing and you agree.
+
+`./install.sh --uninstall` removes the command and the `PATH` block, and offers to restore a backed-up
+old copy. Your config, ssh entries, keys and keyring passwords are left in place.
 
 ## Configure
 
@@ -183,7 +195,7 @@ Host app-01 app-02
 ## Development
 
 ```bash
-shellcheck menu.sh
+shellcheck menu.sh install.sh
 bats tests/
 ```
 

@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+#
+# install.sh - install Script Selector for the current user (no sudo).
+#
+#   ./install.sh               interactive install
+#   ./install.sh --dry-run     show what would be done, change nothing
+#   ./install.sh --uninstall   remove the command (your data is kept)
+#
+# The command is a symlink to menu.sh in this repository, so "git pull"
+# updates it. Running the installer again is safe: nothing is duplicated.
+
+set -euo pipefail
+
+readonly PROG=${0##*/}
+REPO_DIR=$(cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")" && pwd)
+readonly REPO_DIR
+readonly MENU="$REPO_DIR/menu.sh"
+readonly CONFIG_FILE="${SCRIPT_SELECTOR_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/script-selector/config}"
+readonly BASHRC="$HOME/.bashrc"
+readonly MARK_BEGIN="# >>> script-selector >>>"
+readonly MARK_END="# <<< script-selector <<<"
+readonly OLD_NAMES=(ssh-menu.sh ssh-menu menu.sh)
+
+dry_run=0 assume_yes=0 action=install opt_name="" opt_dir=""
+
+usage() {
+    cat <<EOF
+Usage: ./$PROG [options]
+
+Install Script Selector as a command for the current user. No sudo needed.
+
+  -n NAME       Command name (asked if not given; default ssh-menu).
+  -d DIR        Folder for the command (default ~/.local/bin).
+  -y            Accept the default answer to every question.
+  --dry-run     Show what would be done; change nothing.
+  --uninstall   Remove the command and the PATH line. Config, hosts,
+                keys and keyring passwords are kept.
+  -h            Show this help.
+EOF
+}
+
+say()  { printf '%s\n' "$*" >&2; }
+warn() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+die()  { warn "$*"; exit 1; }
+
+# shellcheck disable=SC2088  # a literal "~/" is the point here
+tilde() { if [[ $1 == "$HOME"/* ]]; then printf '~/%s' "${1#"$HOME"/}"; else printf '%s' "$1"; fi; }
+
+# Run a command, or only print it in dry-run mode.
+do_run() {
+    if (( dry_run )); then
+        say "  [dry-run] $*"
+    else
+        "$@"
+    fi
+}
+
+ask() {   # ask VAR "Question" default
+    local reply
+    if (( assume_yes || dry_run )); then
+        printf -v "$1" '%s' "$3"
+        say "$2 [$3]: $3"
+        return
+    fi
+    printf '%s [%s]: ' "$2" "$3" >&2
+    IFS= read -r reply || { say ""; die "cancelled"; }
+    reply=${reply#"${reply%%[![:space:]]*}"}
+    reply=${reply%"${reply##*[![:space:]]}"}
+    printf -v "$1" '%s' "${reply:-$3}"
+}
+
+confirm() {   # confirm "Question" y|n
+    local reply hint="y/N"
+    [[ $2 == y ]] && hint="Y/n"
+    if (( assume_yes || dry_run )); then
+        say "$1 [$hint]: $2"
+        [[ $2 == y ]]
+        return
+    fi
+    printf '%s [%s]: ' "$1" "$hint" >&2
+    IFS= read -r reply || { say ""; die "cancelled"; }
+    reply=${reply,,}
+    reply=${reply:-$2}
+    [[ $reply == y || $reply == yes || $reply == s || $reply == si ]]
+}
+
+in_path() {
+    local dir=$1 entry
+    local -a entries
+    IFS=: read -r -a entries <<< "$PATH"
+    for entry in "${entries[@]}"; do
+        [[ ${entry/#\~/$HOME} == "$dir" ]] && return 0
+    done
+    return 1
+}
+
+points_to_us() { [[ -L $1 && $(realpath -- "$1" 2>/dev/null) == "$(realpath -- "$MENU")" ]]; }
+
+expand() { local p=${1/#\~/$HOME}; printf '%s' "${p%/}"; }
+
+# Old copies: executables named like the menu, in PATH, that are not our symlink.
+find_old_copies() {
+    local entry name f
+    local -a entries
+    local -A seen=()
+    IFS=: read -r -a entries <<< "$PATH"
+    for entry in "${entries[@]}"; do
+        entry=${entry/#\~/$HOME}
+        for name in "${OLD_NAMES[@]}"; do
+            f=$entry/$name
+            [[ -f $f && -x $f && -z ${seen[$f]:-} ]] || continue
+            seen[$f]=1
+            points_to_us "$f" && continue
+            grep -q 'SSH_DIRECTORY=' "$f" 2>/dev/null && printf '%s\n' "$f"
+        done
+    done
+}
+
+# Folder hardcoded in an old copy (SSH_DIRECTORY="..."), if any.
+old_scripts_dir() {
+    local line
+    line=$(grep -m1 -E '^[[:space:]]*SSH_DIRECTORY=' "$1" 2>/dev/null) || return 1
+    line=${line#*=}
+    line=${line%%#*}
+    line=${line//\"/}
+    line=${line//\'/}
+    line=${line//[[:space:]]/}
+    [[ -n $line ]] && printf '%s' "${line%/}"
+}
+
+check_dependencies() {
+    local cmd missing=() optional=()
+    (( BASH_VERSINFO[0] >= 4 )) || die "bash 4 or newer is required (found $BASH_VERSION)"
+    for cmd in find realpath sort awk sed ssh; do
+        command -v "$cmd" >/dev/null || missing+=("$cmd")
+    done
+    (( ${#missing[@]} == 0 )) || die "missing required commands: ${missing[*]}"
+
+    say "Optional tools:"
+    report() {   # report CMD PACKAGE "what for"
+        if command -v "$1" >/dev/null; then
+            say "  ok       $1  ($3)"
+        else
+            say "  missing  $1  ($3)"
+            optional+=("$2")
+        fi
+    }
+    report fzf fzf "fuzzy search in the menu"
+    report sshpass sshpass "log in with keyring passwords"
+    report secret-tool libsecret-tools "keyring passwords"
+    if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+        report wl-copy wl-clipboard "copy passwords to the clipboard"
+    else
+        report xclip xclip "copy passwords to the clipboard"
+    fi
+    if (( ${#optional[@]} > 0 )); then
+        say "  Install them with: sudo apt install ${optional[*]}"
+    fi
+    say ""
+}
+
+ensure_path_line() {
+    local dir=$1 line
+    in_path "$dir" && return 0
+    if [[ -f $BASHRC ]] && grep -qxF "$MARK_BEGIN" "$BASHRC"; then
+        say "$(tilde "$dir") is not in this shell's PATH yet, but ~/.bashrc already adds it: open a new terminal."
+        return 0
+    fi
+    if [[ $dir == "$HOME"/* ]]; then
+        line="export PATH=\"\$HOME/${dir#"$HOME"/}:\$PATH\""
+    else
+        line="export PATH=\"$dir:\$PATH\""
+    fi
+    say "$(tilde "$dir") is not in your PATH."
+    if confirm "Add it to ~/.bashrc? ($line)" y; then
+        if (( dry_run )); then
+            say "  [dry-run] append to ~/.bashrc: $line"
+        else
+            printf '\n%s\n%s\n%s\n' "$MARK_BEGIN" "$line" "$MARK_END" >> "$BASHRC"
+            say "Added. Open a new terminal, or run: source ~/.bashrc"
+        fi
+    else
+        say "Add this line to your shell startup file yourself:"
+        say "  $line"
+    fi
+}
+
+write_config() {
+    local rescued=$1
+    if [[ -f $CONFIG_FILE ]]; then
+        if [[ -n $rescued ]] && ! grep -qE '^[[:space:]]*SCRIPTS_DIR[[:space:]]*=' "$CONFIG_FILE"; then
+            if confirm "Add SCRIPTS_DIR=$(tilde "$rescued") to $(tilde "$CONFIG_FILE")?" y; then
+                if (( dry_run )); then
+                    say "  [dry-run] append SCRIPTS_DIR to $(tilde "$CONFIG_FILE")"
+                else
+                    printf 'SCRIPTS_DIR=%s\n' "$(tilde "$rescued")" >> "$CONFIG_FILE"
+                fi
+            fi
+        else
+            say "Config kept as it is: $(tilde "$CONFIG_FILE")"
+        fi
+        return
+    fi
+    local dir_line="# SCRIPTS_DIR=~/scripts"
+    [[ -n $rescued ]] && dir_line="SCRIPTS_DIR=$(tilde "$rescued")"
+    if (( dry_run )); then
+        say "  [dry-run] create $(tilde "$CONFIG_FILE") with: $dir_line"
+        return
+    fi
+    ( umask 077; mkdir -p -- "$(dirname -- "$CONFIG_FILE")" )
+    cat > "$CONFIG_FILE" <<EOF
+# Script Selector settings (KEY=value; read as data, never executed).
+$dir_line
+# SSH_CONFIG=~/.ssh/config
+# USE_FZF=auto
+# HOSTS_FILE=~/.ssh/config.d/script-selector.conf
+# KEYS_DIR=~/.ssh/keys
+EOF
+    say "Created $(tilde "$CONFIG_FILE")"
+}
+
+do_install() {
+    local -a old=()
+    local f name dir target rescued="" stamp
+    [[ -f $MENU ]] || die "menu.sh not found next to $PROG"
+    check_dependencies
+
+    mapfile -t old < <(find_old_copies)
+    for f in "${old[@]}"; do
+        say "Found an old copy of the menu: $(tilde "$f")"
+        if [[ -z $rescued ]] && rescued=$(old_scripts_dir "$f"); then
+            say "  it lists the scripts in $(tilde "$rescued")"
+        fi
+    done
+    (( ${#old[@]} == 0 )) || say ""
+
+    # Defaults follow the old copy, so the command you are used to keeps working.
+    name=$opt_name dir=$opt_dir
+    if [[ -z $name ]]; then
+        local default_name=ssh-menu
+        (( ${#old[@]} > 0 )) && default_name=${old[0]##*/}
+        ask name "Command name" "$default_name"
+    fi
+    [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid command name: $name"
+    if [[ -z $dir ]]; then
+        local default_dir=$HOME/.local/bin
+        (( ${#old[@]} > 0 )) && default_dir=$(dirname -- "${old[0]}")
+        ask dir "Install in" "$(tilde "$default_dir")"
+    fi
+    dir=$(expand "$dir")
+    target=$dir/$name
+    say ""
+
+    if points_to_us "$target"; then
+        say "Already installed: $(tilde "$target") -> $(tilde "$MENU")"
+    else
+        if [[ -e $target || -L $target ]]; then
+            say "$(tilde "$target") already exists and is not this installation."
+            stamp=$(date +%Y%m%d-%H%M%S)
+            confirm "Replace it? It is kept as $(tilde "$target").bak-$stamp" y ||
+                die "nothing changed"
+            do_run mv -- "$target" "$target.bak-$stamp"
+        fi
+        [[ -d $dir ]] || do_run mkdir -p -- "$dir"
+        do_run ln -s -- "$MENU" "$target"
+        (( dry_run )) || say "Installed: $(tilde "$target") -> $(tilde "$MENU")"
+    fi
+
+    # Old copies under another name would keep running the outdated script.
+    for f in "${old[@]}"; do
+        [[ $f == "$target" || ! -e $f ]] && continue
+        stamp=$(date +%Y%m%d-%H%M%S)
+        if confirm "Rename the old copy $(tilde "$f") to ${f##*/}.bak-$stamp so it stops running?" y; then
+            do_run mv -- "$f" "$f.bak-$stamp"
+        fi
+    done
+
+    write_config "$rescued"
+    ensure_path_line "$dir"
+    say ""
+    say "Done. Run: $name        (help: $name -h)"
+}
+
+do_uninstall() {
+    local entry f removed=0 bak
+    local -a entries dirs=()
+    if [[ -n $opt_dir ]]; then
+        dirs=("$(expand "$opt_dir")")
+    else
+        IFS=: read -r -a entries <<< "$PATH"
+        for entry in "${entries[@]}" "$HOME/.local/bin" "$HOME/bin"; do
+            dirs+=("${entry/#\~/$HOME}")
+        done
+    fi
+    local -A seen=()
+    for entry in "${dirs[@]}"; do
+        [[ -d $entry && -z ${seen[$entry]:-} ]] || continue
+        seen[$entry]=1
+        for f in "$entry"/*; do
+            [[ -n $opt_name && ${f##*/} != "$opt_name" ]] && continue
+            points_to_us "$f" || continue
+            say "Removing $(tilde "$f")"
+            do_run rm -- "$f"
+            removed=1
+            bak=$(compgen -G "$f.bak-*" | LC_ALL=C sort | tail -n 1 || true)
+            if [[ -n $bak ]] && confirm "Restore the previous version $(tilde "$bak")?" n; then
+                do_run mv -- "$bak" "$f"
+            fi
+        done
+    done
+    (( removed )) || say "No installed command found."
+
+    if [[ -f $BASHRC ]] && grep -qxF "$MARK_BEGIN" "$BASHRC"; then
+        say "Removing the PATH lines from ~/.bashrc (backup: ~/.bashrc.bak)"
+        if (( dry_run )); then
+            say "  [dry-run] delete the script-selector block from ~/.bashrc"
+        else
+            cp -p -- "$BASHRC" "$BASHRC.bak"
+            sed -i "/^$MARK_BEGIN\$/,/^$MARK_END\$/d" "$BASHRC"
+        fi
+    fi
+    say "Kept: $(tilde "$CONFIG_FILE"), your ssh config, keys and keyring passwords."
+}
+
+main() {
+    while (( $# )); do
+        case $1 in
+            -n) opt_name=${2:?-n needs a name}; shift ;;
+            -d) opt_dir=${2:?-d needs a folder}; shift ;;
+            -y) assume_yes=1 ;;
+            --dry-run) dry_run=1 ;;
+            --uninstall) action=uninstall ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "unknown option: $1 (see -h)" ;;
+        esac
+        shift
+    done
+    (( dry_run )) && say "Dry run: nothing will be changed."
+    if [[ $action == install ]]; then do_install; else do_uninstall; fi
+}
+
+main "$@"
