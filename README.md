@@ -79,12 +79,13 @@ Host patterns such as `Host *` or `Host db-??` are skipped. `Include` directives
 ## Usage
 
 ```text
-sshelf [-d DIR] [-t TYPE] [-l] [-n] [-a] [FILTER]
+sshelf [-d DIR] [-t TYPE] [-l] [-n] [-a] [FILTER] [-- ARGS...]
 sshelf new
 sshelf pass [-p | -e | -r] HOST
 sshelf import [-o FILE] [-k KEYS_DIR] [DIR]
 
   FILTER   an exact name runs it directly; anything else filters the menu
+  -- ARGS  arguments for the script (not for SSH hosts)
   -t TYPE  open the menu (or -l) at one type
   -l       list entries and exit
   -n       numbered menu even if fzf is installed
@@ -154,6 +155,34 @@ $ sshelf lab-01        # exact name: runs `ssh lab-01` straight away, no questio
   so a slip of the finger does not restart a service. Running one by its exact name does not ask.
 - With a single type, or with a filter, the type step is skipped. `MENU=flat` turns it off for good.
 - In fzf, Esc on the entry list goes back to the types.
+
+### Arguments for scripts
+
+Everything after `--` goes to the script, so one script can serve several cases:
+
+```console
+$ sshelf restart-service -- nginx --dry-run
+$ sshelf rest -- nginx          # a filter works too: the script you pick gets "nginx"
+```
+
+A script can also declare its arguments, and the menu then asks for them:
+
+```bash
+#!/usr/bin/env bash
+# summary: Restart a service on the QA server
+# args: SERVICE [--dry-run]
+```
+
+```text
+  restart-service takes: SERVICE [--dry-run]
+  Arguments (Enter for none): nginx --dry-run
+
+  Run restart-service nginx --dry-run? [y/N]
+```
+
+- The answer is split on spaces, with no quoting. For an argument that contains spaces, use `--` on
+  the command line, where your shell handles the quotes.
+- SSH hosts take no arguments. Use `ssh HOST COMMAND` to run something remotely.
 
 Scripts run with `bash`, from the scripts folder as the working directory.
 

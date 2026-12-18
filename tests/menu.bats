@@ -849,3 +849,53 @@ ssh/lab-01" ]
     [[ "$output" == *"MENU must be grouped or flat"* ]]
     [[ "$output" == *"access   3 entries"* ]]
 }
+
+# --- arguments for scripts -------------------------------------------------
+
+args_setup() {
+    printf '#!/bin/bash\n# summary: Restart a service\n# args: SERVICE [--dry-run]\nprintf "arg=[%%s]\\n" "$@"\n' > "$HOME/scripts/restart.sh"
+}
+
+@test "NAME -- ARGS passes the arguments to the script, spaces and all" {
+    args_setup
+    run "$MENU" restart -- nginx --dry-run 'two words'
+    [ "$status" -eq 0 ]
+    [ "$output" = "arg=[nginx]
+arg=[--dry-run]
+arg=[two words]" ]
+}
+
+@test "arguments are refused for SSH hosts and without --" {
+    run "$MENU" lab-01 -- uptime
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"arguments after -- are for scripts"* ]]
+    run "$MENU" lab-01 uptime
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"NAME -- ARGS"* ]]
+}
+
+@test "a filter with -- passes the arguments to the script picked in the menu" {
+    args_setup
+    printf 'echo other\n' > "$HOME/scripts/restart-all.sh"
+    run bash -c "printf '2\ny\n' | '$MENU' -n rest -- redis"
+    [[ "$output" == *"Run restart redis? [y/N]"* ]]
+    [[ "$output" == *"arg=[redis]"* ]]
+}
+
+@test "the menu asks for arguments when the script declares # args:" {
+    args_setup
+    run bash -c "printf '4\n2\nnginx --dry-run\ny\n' | '$MENU' -n"
+    [[ "$output" == *"restart takes: SERVICE [--dry-run]"* ]]
+    [[ "$output" == *"Run restart nginx --dry-run? [y/N]"* ]]
+    [[ "$output" == *"arg=[nginx]"*"arg=[--dry-run]"* ]]
+    run bash -c "printf '4\n2\n\ny\n' | '$MENU' -n"
+    [[ "$output" == *"Run restart? [y/N]"* ]]
+    [[ "$output" == *"arg=[]"* ]]          # printf with no arguments: none were passed
+    [[ "$output" != *"arg=[nginx]"* ]]
+}
+
+@test "scripts without # args: are not asked for arguments" {
+    run bash -c "printf '4\n1\ny\n' | '$MENU' -n"
+    [[ "$output" != *"Arguments"* ]]
+    [[ "$output" == *"ran backup"* ]]
+}

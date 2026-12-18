@@ -17,11 +17,11 @@
 set -euo pipefail
 
 readonly PROG=${0##*/}
-readonly VERSION="3.3.0"
+readonly VERSION="3.4.0"
 
 usage() {
     cat <<EOF
-Usage: $PROG [options] [FILTER]
+Usage: $PROG [options] [FILTER] [-- ARGS...]
        $PROG new                                    add an SSH access step by step
        $PROG pass [-p|-e|-r] HOST                   keyring password of a host
        $PROG import [-o FILE] [-k KEYS_DIR] [DIR]   scripts -> ssh config entries
@@ -36,6 +36,8 @@ Pick a script or SSH host and run it.
 
   FILTER          Exact name runs it directly (e.g. "prod/web" or "web");
                   anything else filters the menu (case-insensitive substring).
+  -- ARGS         Arguments for the script (not for SSH hosts), e.g.
+                  "$PROG restart-service -- nginx --dry-run".
 
 The menu first asks for a type ("access (12)", "tasks (4)"), then the entry;
 with one type only, or with a FILTER, it goes straight to the entries.
@@ -45,6 +47,7 @@ with one type only, or with a FILTER, it goes straight to the entries.
     a header line overrides it, and another one describes it in the menu:
         # type: access
         # summary: Restart the API on the QA server
+    and "# args: SERVICE [--dry-run]" makes the menu ask for arguments.
 
 Options:
   -d DIR          Scripts directory (overrides env and config file).
@@ -136,23 +139,26 @@ read_config() {
 }
 
 # Entry tables: parallel arrays indexed together.
-labels=() kinds=() targets=() types=() summaries=()
+labels=() kinds=() targets=() types=() summaries=() argspecs=()
 
 readonly ACCESS_TYPE=access
 
-add_entry() {   # add_entry LABEL KIND TARGET TYPE [SUMMARY]
+add_entry() {   # add_entry LABEL KIND TARGET TYPE [SUMMARY] [ARGS_HINT]
     labels+=("$1"); kinds+=("$2"); targets+=("$3"); types+=("$4"); summaries+=("${5:-}")
+    argspecs+=("${6:-}")
 }
 
-# "# type: X" and "# summary: text" among the first 20 lines of a script.
-script_header() {   # script_header FILE -> sets hdr_type, hdr_summary
+# "# type: X", "# summary: text" and "# args: hint" among the first 20 lines of a script.
+script_header() {   # script_header FILE -> sets hdr_type, hdr_summary, hdr_args
     local line n=0
-    hdr_type="" hdr_summary=""
+    hdr_type="" hdr_summary="" hdr_args=""
     while IFS= read -r line && (( n++ < 20 )); do
         if [[ $line =~ ^#[[:space:]]*type:[[:space:]]*([A-Za-z0-9_-]+) ]]; then
             hdr_type=${BASH_REMATCH[1],,}
         elif [[ $line =~ ^#[[:space:]]*summary:[[:space:]]*(.*[^[:space:]]) ]]; then
             hdr_summary=${BASH_REMATCH[1]}
+        elif [[ $line =~ ^#[[:space:]]*args:[[:space:]]*(.*[^[:space:]]) ]]; then
+            hdr_args=${BASH_REMATCH[1]}
         fi
     done < "$1"
 }
@@ -168,7 +174,7 @@ collect_scripts() {
         if [[ -z $type ]]; then
             if [[ $rel == */* ]]; then type=${rel%%/*}; type=${type,,}; else type=tasks; fi
         fi
-        add_entry "${rel%.sh}" script "$path" "$type" "$hdr_summary"
+        add_entry "${rel%.sh}" script "$path" "$type" "$hdr_summary" "$hdr_args"
     done < <(find -L "$dir" -mindepth 1 -name '.*' -prune -o \
                   -type f -name '*.sh' -print0 | LC_ALL=C sort -z)
 }
@@ -305,16 +311,30 @@ connect_ssh() {
     exec ssh -- "$host"
 }
 
-run_entry() {   # run_entry INDEX [ask]: "ask" confirms entries that are not accesses
-    local i=$1
+# run_entry INDEX [ask]: with "ask" (picked from the menu), scripts with an
+# "# args:" header prompt for arguments, and entries that are not accesses
+# confirm first. Arguments after "--" (task_args) go to scripts only.
+run_entry() {
+    local i=$1 reply shown
+    if [[ ${kinds[i]} == ssh ]] && (( ${#task_args[@]} )); then
+        die "arguments after -- are for scripts; '${labels[i]}' is an SSH host"
+    fi
+    if [[ ${2:-} == ask && ${kinds[i]} == script && -n ${argspecs[i]} ]] && (( ! ${#task_args[@]} )); then
+        printf '\n  %s takes: %s\n' "${labels[i]}" "${argspecs[i]}" >&2
+        printf '  Arguments (Enter for none): ' >&2
+        IFS= read -r reply || { printf '\n' >&2; exit 0; }
+        [[ $reply == *[\"\'\\]* ]] && warn "quotes and backslashes are passed as they are; split on spaces only"
+        read -r -a task_args <<< "$reply"
+    fi
     if [[ ${2:-} == ask && ${types[i]} != "$ACCESS_TYPE" ]]; then
+        shown=${labels[i]}$(quote_args "${task_args[@]}")
         printf '\n' >&2
-        confirm "  Run ${labels[i]}?" n || exit 0
+        confirm "  Run $shown?" n || exit 0
     fi
     case ${kinds[i]} in
         script)
             cd -- "$scripts_dir"
-            exec bash -- "${targets[i]}"
+            exec bash -- "${targets[i]}" "${task_args[@]}"
             ;;
         ssh)
             connect_ssh "${targets[i]}"
@@ -1864,8 +1884,14 @@ main() {
         "cmd_$cmd" "$@" || rc=$?
         exit "$rc"
     fi
-    (( $# <= 1 )) || die "too many arguments (see -h)"
     filter=${1:-}
+    (( $# )) && shift
+    if [[ ${1:-} == -- ]]; then
+        shift
+        task_args=("$@")
+    elif (( $# )); then
+        die "too many arguments; to pass arguments to a script use: $PROG NAME -- ARGS (see -h)"
+    fi
 
     if [[ -d $scripts_dir ]]; then
         collect_scripts "$scripts_dir"
@@ -1923,5 +1949,5 @@ main() {
 }
 
 scripts_dir="" ssh_config="" hosts_file="" keys_dir="" view=() picked="" stage="" gpg_pass=()
-use_fzf=0 hdr_type="" hdr_summary="" type_names=() type_counts=()
+use_fzf=0 hdr_type="" hdr_summary="" hdr_args="" type_names=() type_counts=() task_args=()
 main "$@"
