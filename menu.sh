@@ -33,6 +33,7 @@ Pick a script or SSH host and run it.
 
 Options:
   -d DIR          Scripts directory (overrides env and config file).
+  -a              Also show hosts hidden with HIDE_HOSTS.
   -l              List entries and exit.
   -n              Never use fzf; show the numbered menu.
   -h              Show this help.
@@ -47,6 +48,7 @@ Config file: \${SCRIPT_SELECTOR_CONFIG:-\${XDG_CONFIG_HOME:-~/.config}/script-se
   USE_FZF=auto                # auto | never
   HOSTS_FILE=~/.ssh/config.d/script-selector.conf   # where "new" writes
   KEYS_DIR=~/.ssh/keys        # where "new" keeps key files
+  HIDE_HOSTS=github.com* gitlab.com*   # hosts kept out of the menu (globs)
 EOF
 }
 
@@ -72,7 +74,7 @@ trim() {
 }
 
 # Read KEY=value pairs without sourcing the file (it is data, not code).
-cfg_scripts_dir="" cfg_ssh_config="" cfg_use_fzf="" cfg_hosts_file="" cfg_keys_dir=""
+cfg_scripts_dir="" cfg_ssh_config="" cfg_use_fzf="" cfg_hosts_file="" cfg_keys_dir="" cfg_hide_hosts=""
 read_config() {
     local file=$1 line key value
     [[ -r $file ]] || return 0
@@ -93,6 +95,7 @@ read_config() {
             USE_FZF)     cfg_use_fzf=$value ;;
             HOSTS_FILE)  cfg_hosts_file=$value ;;
             KEYS_DIR)    cfg_keys_dir=$value ;;
+            HIDE_HOSTS)  cfg_hide_hosts=$value ;;
             *)           warn "$file: unknown key '$key'" ;;
         esac
     done < "$file"
@@ -122,6 +125,19 @@ readonly KEYRING_MARKER="# script-selector: keyring"
 
 collect_ssh_hosts() { parse_ssh_file "$1" 0; }
 
+# HIDE_HOSTS: space-separated globs of hosts kept out of the menu (still known
+# to ssh and to the other commands). -a shows them anyway.
+hide_patterns=() show_hidden=0
+is_hidden() {
+    local pattern
+    (( show_hidden )) && return 1
+    for pattern in "${hide_patterns[@]}"; do
+        # shellcheck disable=SC2053  # the pattern is a glob on purpose
+        [[ $1 == $pattern ]] && return 0
+    done
+    return 1
+}
+
 parse_ssh_file() {
     local file=$1 depth=$2 line keyword rest name pattern inc key
     local -a words found block=()
@@ -149,7 +165,7 @@ parse_ssh_file() {
                     [[ -n ${ssh_seen_hosts[$name]:-} ]] && continue
                     ssh_seen_hosts[$name]=1
                     ssh_host_file[$name]=$file
-                    add_entry "ssh/$name" ssh "$name"
+                    is_hidden "$name" || add_entry "ssh/$name" ssh "$name"
                 done
                 ;;
             identityfile)
@@ -1087,8 +1103,9 @@ main() {
     case ${1:-} in
         import|new|pass|backup|restore) cmd=$1; shift ;;
     esac
-    while [[ -z $cmd ]] && getopts ":d:lnhV" opt; do
+    while [[ -z $cmd ]] && getopts ":d:alnhV" opt; do
         case $opt in
+            a) show_hidden=1 ;;
             d) opt_dir=$OPTARG ;;
             l) list_only=1 ;;
             n) no_fzf=1 ;;
@@ -1106,6 +1123,7 @@ main() {
     scripts_dir=$(expand_tilde "${explicit_dir:-$HOME/scripts}")
     scripts_dir=${scripts_dir%/}
     ssh_config=$(expand_tilde "${cfg_ssh_config:-$HOME/.ssh/config}")
+    read -r -a hide_patterns <<< "$cfg_hide_hosts"
 
     hosts_file=$(expand_tilde "${cfg_hosts_file:-$HOME/.ssh/config.d/script-selector.conf}")
     keys_dir=$(expand_tilde "${cfg_keys_dir:-$HOME/.ssh/keys}")

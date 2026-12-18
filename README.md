@@ -61,6 +61,7 @@ SSH_CONFIG=~/.ssh/config    # "none" hides SSH hosts
 USE_FZF=auto                # auto | never
 HOSTS_FILE=~/.ssh/config.d/script-selector.conf   # where "new" writes
 KEYS_DIR=~/.ssh/keys        # where "new" keeps key files
+HIDE_HOSTS=github.com* gitlab.com*   # hosts kept out of the menu (globs); -a shows them
 ```
 
 Host patterns such as `Host *` or `Host db-??` are skipped. `Include` directives are followed the same way OpenSSH does.
@@ -76,6 +77,7 @@ menu.sh import [-o FILE] [-k KEYS_DIR] [DIR]
   FILTER   an exact name runs it directly; anything else filters the menu
   -l       list entries and exit
   -n       numbered menu even if fzf is installed
+  -a       also show hosts hidden with HIDE_HOSTS
 ```
 
 ## Example

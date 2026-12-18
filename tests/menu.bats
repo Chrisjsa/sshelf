@@ -425,3 +425,24 @@ Host client-x
     [ "$status" -eq 1 ]
     [[ "$output" == *"sudo apt install libsecret-tools"* ]]
 }
+
+# --- HIDE_HOSTS ------------------------------------------------------------
+
+@test "HIDE_HOSTS keeps matching hosts out of the menu; -a shows them" {
+    printf 'Host github.com-work gitlab.com\n    HostName github.com\n' >> "$HOME/.ssh/config"
+    mkdir -p "$XDG_CONFIG_HOME/script-selector"
+    printf 'HIDE_HOSTS=github.com* gitlab.com  jump.*\n' > "$XDG_CONFIG_HOME/script-selector/config"
+    run "$MENU" -l ssh/
+    [ "$output" = "ssh/bastion
+ssh/lab-01" ]
+    run "$MENU" -a -l ssh/
+    [[ "$output" == *"ssh/github.com-work"* ]]
+    [[ "$output" == *"ssh/jump.example.test"* ]]
+}
+
+@test "hidden hosts still count as existing for new" {
+    mkdir -p "$XDG_CONFIG_HOME/script-selector"
+    printf 'HIDE_HOSTS=bastion\n' > "$XDG_CONFIG_HOME/script-selector/config"
+    run bash -c "printf 'bastion\n' | '$MENU' new"
+    [[ "$output" == *"'bastion' already exists"* ]]
+}

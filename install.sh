@@ -215,6 +215,7 @@ $dir_line
 # USE_FZF=auto
 # HOSTS_FILE=~/.ssh/config.d/script-selector.conf
 # KEYS_DIR=~/.ssh/keys
+# HIDE_HOSTS=github.com* gitlab.com*
 EOF
     say "Created $(tilde "$CONFIG_FILE")"
 }
