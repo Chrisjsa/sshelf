@@ -264,3 +264,164 @@ Host app-01 app-02
     run "$MENU" import "$HOME/access"
     [[ "$output" == *"note     prod-db: key not found at ~/access/keys/solo.pem"* ]]
 }
+
+# --- keyring, pass and new -------------------------------------------------
+# Fakes: secret-tool keeps passwords in files, sshpass and wl-copy record calls.
+
+fake_keyring_tools() {
+    cat > "$HOME/bin/secret-tool" <<'SH'
+#!/bin/bash
+cmd=$1; shift
+while (( $# )); do [[ $1 == host ]] && host=$2; shift; done
+mkdir -p "$HOME/.keyring"
+case $cmd in
+    store)  cat > "$HOME/.keyring/$host" ;;
+    lookup) cat "$HOME/.keyring/$host" 2>/dev/null ;;
+    clear)  rm "$HOME/.keyring/$host" 2>/dev/null ;;
+esac
+SH
+    printf '#!/bin/sh\necho "sshpass $* SSHPASS=$SSHPASS"\n' > "$HOME/bin/sshpass"
+    cat > "$HOME/bin/wl-copy" <<'SH'
+#!/bin/sh
+if [ "$1" = --clear ]; then : > "$HOME/.clip"; else cat > "$HOME/.clip"; fi
+SH
+    printf '#!/bin/sh\ncat "$HOME/.clip"\n' > "$HOME/bin/wl-paste"
+    chmod +x "$HOME/bin/secret-tool" "$HOME/bin/sshpass" "$HOME/bin/wl-copy" "$HOME/bin/wl-paste"
+    export WAYLAND_DISPLAY=test-display
+}
+
+fake_private_key() {
+    mkdir -p "$(dirname "$1")"
+    printf -- '-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----\n' > "$1"
+}
+
+@test "new with a keyring password: writes the entry, stores the password, adds Include, logs in" {
+    fake_keyring_tools
+    run bash -c "printf 'qa-shop\n192.0.2.50\nops\n2222\n3\ns3cret\ns3cret\ny\ny\n' | '$MENU' new"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"s3cret"* ]]
+    conf="$HOME/.ssh/config.d/script-selector.conf"
+    [ "$(stat -c %a "$conf")" = "600" ]
+    [ "$(cat "$conf")" = "
+Host qa-shop
+    HostName 192.0.2.50
+    User ops
+    Port 2222
+    PreferredAuthentications password,keyboard-interactive
+    # script-selector: keyring" ]
+    [ "$(cat "$HOME/.keyring/qa-shop")" = "s3cret" ]
+    [ "$(head -1 "$HOME/.ssh/config")" = "Include config.d/script-selector.conf" ]
+    ls "$HOME"/.ssh/config.bak-* >/dev/null
+
+    run "$MENU" qa-shop
+    [ "$output" = "sshpass -e ssh -o StrictHostKeyChecking=accept-new -- qa-shop SSHPASS=s3cret" ]
+}
+
+@test "new with a new key file: moves it to ~/.ssh/keys with mode 600" {
+    fake_keyring_tools
+    fake_private_key "$HOME/Downloads/client-x.pem"
+    run bash -c "printf 'client-x\nclient.example.test\ndeploy\n\n2\n~/Downloads/client-x.pem\n\ny\nn\n' | '$MENU' new"
+    [ "$status" -eq 0 ]
+    [ ! -e "$HOME/Downloads/client-x.pem" ]
+    [ "$(stat -c %a "$HOME/.ssh/keys/client-x.pem")" = "600" ]
+    [ "$(stat -c %a "$HOME/.ssh/keys")" = "700" ]
+    [ "$(cat "$HOME/.ssh/config.d/script-selector.conf")" = "
+Host client-x
+    HostName client.example.test
+    User deploy
+    IdentityFile ~/.ssh/keys/client-x.pem
+    IdentitiesOnly yes" ]
+    [[ "$output" == *"Include config.d/script-selector.conf"* ]]
+}
+
+@test "new rejects a file that is not a private key" {
+    fake_keyring_tools
+    printf 'hello\n' > "$HOME/notes.txt"
+    run bash -c "printf 'x1\nh1\n\n\n2\n$HOME/notes.txt\n' | '$MENU' new"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"does not look like a private key"* ]]
+}
+
+@test "new with an existing shared key joins its shared block" {
+    fake_keyring_tools
+    fake_private_key "$HOME/.ssh/keys/team-a.pem"
+    mkdir -p "$HOME/.ssh/config.d"
+    printf 'Host app-01\n    HostName 192.0.2.11\nHost app-02\n    HostName 192.0.2.12\n\nHost app-01 app-02\n    IdentityFile ~/.ssh/keys/team-a.pem\n    IdentitiesOnly yes\n' \
+        > "$HOME/.ssh/config.d/script-selector.conf"
+    printf 'Include config.d/*.conf\n' > "$HOME/.ssh/config"
+    run bash -c "printf 'app-03\n192.0.2.13\n\n\n1\n1\ny\n' | '$MENU' new"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"~/.ssh/keys/team-a.pem  (used by 2 host(s))"* ]]
+    [[ "$output" == *"joined the shared block"* ]]
+    grep -qx 'Host app-01 app-02 app-03' "$HOME/.ssh/config.d/script-selector.conf"
+    [ "$(grep -c IdentityFile "$HOME/.ssh/config.d/script-selector.conf")" = "1" ]
+}
+
+@test "new re-prompts for a name that already exists and changes nothing if cancelled" {
+    fake_keyring_tools
+    fake_private_key "$HOME/Downloads/k.pem"
+    run bash -c "printf 'bastion\nfresh\nh.example.test\n\n\n2\n$HOME/Downloads/k.pem\ny\nn\n' | '$MENU' new"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"'bastion' already exists"* ]]
+    [[ "$output" == *"nothing was changed"* ]]
+    [ -e "$HOME/Downloads/k.pem" ]
+    [ ! -e "$HOME/.ssh/config.d/script-selector.conf" ]
+}
+
+@test "pass -e stores a password and marks an imported host" {
+    fake_keyring_tools
+    mkdir -p "$HOME/.ssh/config.d"
+    printf 'Host legacy\n    HostName legacy.example.test\n' > "$HOME/.ssh/config.d/access.conf"
+    printf 'Include config.d/*.conf\n' > "$HOME/.ssh/config"
+    run bash -c "printf 'pw-1\npw-1\n' | '$MENU' pass -e legacy"
+    [ "$status" -eq 0 ]
+    [ "$(sed -n 2p "$HOME/.ssh/config.d/access.conf")" = "    # script-selector: keyring" ]
+    [ -e "$HOME/.ssh/config.d/access.conf.bak" ]
+
+    run "$MENU" legacy
+    [[ "$output" == *"SSHPASS=pw-1" ]]
+}
+
+@test "pass copies to the clipboard and clears it; -p prints; -r removes" {
+    fake_keyring_tools
+    mkdir -p "$HOME/.keyring"
+    printf 'pw-2' > "$HOME/.keyring/lab-01"
+    SCRIPT_SELECTOR_CLIP_SECONDS=1 run "$MENU" pass lab-01
+    [ "$status" -eq 0 ]
+    [ "$(cat "$HOME/.clip")" = "pw-2" ]
+    [[ "$output" != *"pw-2"* ]]
+    sleep 2
+    [ -z "$(cat "$HOME/.clip")" ]
+
+    run "$MENU" pass -p lab-01
+    [ "$output" = "pw-2" ]
+
+    run "$MENU" pass -r lab-01
+    [ "$status" -eq 0 ]
+    run "$MENU" pass -p lab-01
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no password stored for 'lab-01'"* ]]
+}
+
+@test "pass -e refuses mismatched passwords" {
+    fake_keyring_tools
+    run bash -c "printf 'one\ntwo\n' | '$MENU' pass -e lab-01"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"passwords do not match"* ]]
+    [ ! -e "$HOME/.keyring/lab-01" ]
+}
+
+@test "a keyring host without a stored password falls back to plain ssh" {
+    fake_keyring_tools
+    printf 'Host qa-old\n    # script-selector: keyring\n' >> "$HOME/.ssh/config"
+    run "$MENU" qa-old
+    [[ "$output" == *"no password stored for 'qa-old'"* ]]
+    [[ "$output" == *"ssh -- qa-old" ]]
+}
+
+@test "pass explains how to install secret-tool when it is missing" {
+    if command -v secret-tool >/dev/null; then skip "secret-tool is installed here"; fi
+    run "$MENU" pass lab-01
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"sudo apt install libsecret-tools"* ]]
+}

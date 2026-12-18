@@ -19,7 +19,10 @@ readonly VERSION="2.1.0"
 usage() {
     cat <<EOF
 Usage: $PROG [options] [FILTER]
-       $PROG import [-o FILE] [-k KEYS_DIR] [DIR]   (see '$PROG import -h')
+       $PROG new                                    add an SSH access step by step
+       $PROG pass [-p|-e|-r] HOST                   keyring password of a host
+       $PROG import [-o FILE] [-k KEYS_DIR] [DIR]   scripts -> ssh config entries
+       (each command has its own -h)
 
 Pick a script or SSH host and run it.
 
@@ -40,6 +43,8 @@ Config file: \${SCRIPT_SELECTOR_CONFIG:-\${XDG_CONFIG_HOME:-~/.config}/script-se
   SCRIPTS_DIR=~/scripts       # folder with your *.sh scripts
   SSH_CONFIG=~/.ssh/config    # "none" disables SSH hosts
   USE_FZF=auto                # auto | never
+  HOSTS_FILE=~/.ssh/config.d/script-selector.conf   # where "new" writes
+  KEYS_DIR=~/.ssh/keys        # where "new" keeps key files
 EOF
 }
 
@@ -65,7 +70,7 @@ trim() {
 }
 
 # Read KEY=value pairs without sourcing the file (it is data, not code).
-cfg_scripts_dir="" cfg_ssh_config="" cfg_use_fzf=""
+cfg_scripts_dir="" cfg_ssh_config="" cfg_use_fzf="" cfg_hosts_file="" cfg_keys_dir=""
 read_config() {
     local file=$1 line key value
     [[ -r $file ]] || return 0
@@ -84,6 +89,8 @@ read_config() {
             SCRIPTS_DIR) cfg_scripts_dir=$value ;;
             SSH_CONFIG)  cfg_ssh_config=$value ;;
             USE_FZF)     cfg_use_fzf=$value ;;
+            HOSTS_FILE)  cfg_hosts_file=$value ;;
+            KEYS_DIR)    cfg_keys_dir=$value ;;
             *)           warn "$file: unknown key '$key'" ;;
         esac
     done < "$file"
@@ -108,18 +115,23 @@ collect_scripts() {
 # Concrete host aliases only: patterns (*, ?, !) are skipped.
 # Include is followed like OpenSSH does: globs allowed, relative paths
 # are relative to ~/.ssh, at most 16 levels deep.
-declare -A ssh_seen_hosts=() ssh_seen_files=()
+declare -A ssh_seen_hosts=() ssh_seen_files=() ssh_host_file=() ssh_keyring=() ssh_key_use=()
+readonly KEYRING_MARKER="# script-selector: keyring"
 
 collect_ssh_hosts() { parse_ssh_file "$1" 0; }
 
 parse_ssh_file() {
-    local file=$1 depth=$2 line keyword rest name pattern inc
-    local -a words found
+    local file=$1 depth=$2 line keyword rest name pattern inc key
+    local -a words found block=()
     (( depth <= 16 )) || { warn "$file: Include nested too deeply"; return 0; }
     [[ -r $file && -z ${ssh_seen_files[$file]:-} ]] || return 0
     ssh_seen_files[$file]=1
     while IFS= read -r line || [[ -n $line ]]; do
         line=$(trim "$line")
+        if [[ ${line,,} == "$KEYRING_MARKER" ]]; then
+            for name in "${block[@]}"; do ssh_keyring[$name]=1; done
+            continue
+        fi
         [[ -z $line || $line == \#* ]] && continue
         keyword=${line%%[[:space:]=]*}
         rest=$(trim "${line:${#keyword}}")
@@ -127,12 +139,20 @@ parse_ssh_file() {
         read -r -a words <<< "$rest"
         case ${keyword,,} in
             host)
+                block=()
                 for name in "${words[@]}"; do
                     [[ $name == \#* ]] && break
-                    [[ $name == *[\*\?\!]* || -n ${ssh_seen_hosts[$name]:-} ]] && continue
+                    [[ $name == *[\*\?\!]* ]] && continue
+                    block+=("$name")
+                    [[ -n ${ssh_seen_hosts[$name]:-} ]] && continue
                     ssh_seen_hosts[$name]=1
+                    ssh_host_file[$name]=$file
                     add_entry "ssh/$name" ssh "$name"
                 done
+                ;;
+            identityfile)
+                key=$(expand_tilde "${words[0]:-}")
+                [[ -n $key ]] && ssh_key_use[$key]=$(( ${ssh_key_use[$key]:-0} + ${#block[@]} ))
                 ;;
             include)
                 for pattern in "${words[@]}"; do
@@ -149,6 +169,45 @@ parse_ssh_file() {
     done < "$file"
 }
 
+# ---------------------------------------------------------------------------
+# Keyring: passwords live in the desktop keyring (libsecret), never in files.
+# ---------------------------------------------------------------------------
+
+keyring_available() { command -v secret-tool >/dev/null; }
+
+keyring_require() {
+    keyring_available ||
+        die "secret-tool not found; install it with: sudo apt install libsecret-tools"
+}
+
+keyring_store() {
+    printf '%s' "$2" | secret-tool store --label="script-selector: $1" \
+        service script-selector host "$1"
+}
+
+keyring_lookup() { secret-tool lookup service script-selector host "$1" 2>/dev/null; }
+
+keyring_clear() { secret-tool clear service script-selector host "$1" 2>/dev/null; }
+
+# Connect to a host; hosts marked for the keyring get their password via sshpass.
+# The password goes through the SSHPASS variable, never on the command line.
+connect_ssh() {
+    local host=$1 pw=""
+    if [[ -n ${ssh_keyring[$host]:-} ]]; then
+        if ! command -v sshpass >/dev/null; then
+            warn "sshpass not found (sudo apt install sshpass); ssh will ask for the password"
+        elif ! keyring_available; then
+            warn "secret-tool not found (sudo apt install libsecret-tools); ssh will ask for the password"
+        elif pw=$(keyring_lookup "$host") && [[ -n $pw ]]; then
+            export SSHPASS=$pw
+            exec sshpass -e ssh -o StrictHostKeyChecking=accept-new -- "$host"
+        else
+            warn "no password stored for '$host' (store it with: $PROG pass -e $host)"
+        fi
+    fi
+    exec ssh -- "$host"
+}
+
 run_entry() {
     local i=$1
     case ${kinds[i]} in
@@ -157,7 +216,7 @@ run_entry() {
             exec bash -- "${targets[i]}"
             ;;
         ssh)
-            exec ssh -- "${targets[i]}"
+            connect_ssh "${targets[i]}"
             ;;
     esac
 }
@@ -386,8 +445,8 @@ cmd_import() {
                 printf '    IdentityFile %s\n    IdentitiesOnly yes\n' "$(tilde_path "${a_key[i]}")"
             fi
             if (( a_pass[i] )); then
-                printf '    # Used sshpass: the password was NOT copied. ssh will ask for it;\n'
-                printf '    # better, install a key on the server (ssh-copy-id).\n'
+                printf '    # Used sshpass: the password was NOT copied. ssh will ask for it,\n'
+                printf '    # or keep it in the keyring with: %s pass -e %s\n' "$PROG" "${a_alias[i]}"
             fi
         done
         for k in "${key_order[@]}"; do
@@ -424,12 +483,370 @@ cmd_import() {
     } >&2
 }
 
+# ---------------------------------------------------------------------------
+# Interactive helpers (prompts go to stderr, answers come from stdin).
+# ---------------------------------------------------------------------------
+
+ask() {   # ask VAR "Question" [default]
+    local reply
+    if [[ -n ${3:-} ]]; then
+        printf '%s [%s]: ' "$2" "$3" >&2
+    else
+        printf '%s: ' "$2" >&2
+    fi
+    local -a edit=()
+    [[ -t 0 ]] && edit=(-e)            # readline: Tab completes paths
+    IFS= read -r "${edit[@]}" reply || { printf '\n' >&2; die "cancelled"; }
+    reply=$(trim "$reply")
+    printf -v "$1" '%s' "${reply:-${3:-}}"
+}
+
+confirm() {   # confirm "Question" y|n  (default answer)
+    local reply hint="y/N"
+    [[ ${2:-n} == y ]] && hint="Y/n"
+    printf '%s [%s]: ' "$1" "$hint" >&2
+    IFS= read -r reply || { printf '\n' >&2; die "cancelled"; }
+    reply=$(trim "${reply,,}")
+    reply=${reply:-${2:-n}}
+    [[ $reply == y || $reply == yes || $reply == s || $reply == si ]]
+}
+
+ask_secret() {   # ask_secret VAR "Question": hidden input, typed twice
+    local first second
+    printf '%s: ' "$2" >&2
+    IFS= read -rs first || { printf '\n' >&2; die "cancelled"; }
+    printf '\nRepeat it: ' >&2
+    IFS= read -rs second || { printf '\n' >&2; die "cancelled"; }
+    printf '\n' >&2
+    [[ -n $first ]] || die "empty password"
+    [[ $first == "$second" ]] || die "passwords do not match"
+    printf -v "$1" '%s' "$first"
+}
+
+# Copy to the clipboard and clear it after CLIP_SECONDS if it still holds the value.
+clipboard_copy() {
+    local value=$1 secs=${SCRIPT_SELECTOR_CLIP_SECONDS:-30}
+    local -a copy paste clear
+    if [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v wl-copy >/dev/null; then
+        copy=(wl-copy) paste=(wl-paste -n) clear=(wl-copy --clear)
+    elif [[ -n ${DISPLAY:-} ]] && command -v xclip >/dev/null; then
+        copy=(xclip -selection clipboard) paste=(xclip -o -selection clipboard)
+        clear=(xclip -selection clipboard)
+    elif [[ -n ${DISPLAY:-} ]] && command -v xsel >/dev/null; then
+        copy=(xsel -ib) paste=(xsel -ob) clear=(xsel -cb)
+    else
+        die "no clipboard tool found (sudo apt install wl-clipboard); use -p to print it"
+    fi
+    printf '%s' "$value" | "${copy[@]}"
+    (
+        sleep "$secs"
+        if [[ $("${paste[@]}" 2>/dev/null) == "$value" ]]; then
+            "${clear[@]}" < /dev/null
+        fi
+    ) </dev/null >/dev/null 2>&1 &
+    disown
+    printf 'Copied to the clipboard; it will be cleared in %ss.\n' "$secs" >&2
+}
+
+# Add the keyring marker under "Host NAME" in the file that defines it.
+add_keyring_marker() {
+    local host=$1 file=${ssh_host_file[$1]:-} n
+    [[ -n $file && -w $file ]] || return 1
+    n=$(awk -v h="$host" 'tolower($1) == "host" && NF == 2 && $2 == h { print NR; exit }' "$file")
+    [[ -n $n ]] || return 1
+    cp -p -- "$file" "$file.bak"
+    sed -i "${n}a\\    $KEYRING_MARKER" "$file"
+}
+
+# Make sure ~/.ssh/config includes FILE; offer to add the Include line at the top.
+ensure_included() {
+    local file=$1 main=$HOME/.ssh/config inc stamp
+    ssh_seen_files=()
+    [[ -r $main ]] && parse_ssh_file "$main" 0 >/dev/null
+    [[ -n ${ssh_seen_files[$file]:-} ]] && return 0
+    inc=$file
+    [[ $inc == "$HOME"/.ssh/* ]] && inc=${inc#"$HOME"/.ssh/}
+    printf '\n~/.ssh/config does not include %s yet.\n' "$(tilde_path "$file")" >&2
+    if confirm "Add 'Include $inc' at the top of ~/.ssh/config (a backup is kept)?" y; then
+        ( umask 077; mkdir -p -- "$HOME/.ssh" )
+        if [[ -e $main ]]; then
+            stamp=$(date +%Y%m%d-%H%M%S)
+            cp -p -- "$main" "$main.bak-$stamp"
+            { printf 'Include %s\n\n' "$inc"; cat -- "$main.bak-$stamp"; } > "$main"
+            printf 'Done. Backup: %s\n' "$(tilde_path "$main.bak-$stamp")" >&2
+        else
+            ( umask 077; printf 'Include %s\n' "$inc" > "$main" )
+            printf 'Created ~/.ssh/config.\n' >&2
+        fi
+    else
+        printf 'Add this line at the TOP of ~/.ssh/config yourself:\n  Include %s\n' "$inc" >&2
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# pass: read, store or remove the keyring password of a host.
+# ---------------------------------------------------------------------------
+
+pass_usage() {
+    cat <<EOF
+Usage: $PROG pass [-p | -e | -r] HOST
+
+Without options, copy the stored password of HOST to the clipboard and clear
+it after 30 seconds. Passwords are kept in the desktop keyring (secret-tool).
+
+  -p    Print the password instead.
+  -e    Store or replace the password (asked twice, hidden) and mark HOST in
+        its ssh config file so the menu logs in with it.
+  -r    Remove the stored password.
+  -h    Show this help.
+EOF
+}
+
+cmd_pass() {
+    local mode=copy opt host pw
+    local OPTIND=1
+    while getopts ":perh" opt; do
+        case $opt in
+            p) mode=print ;;
+            e) mode=edit ;;
+            r) mode=remove ;;
+            h) pass_usage; exit 0 ;;
+            *) die "pass: unknown option -$OPTARG" ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+    (( $# == 1 )) || die "pass: give one host (see '$PROG pass -h')"
+    host=$1
+    keyring_require
+    [[ $ssh_config == none ]] || collect_ssh_hosts "$ssh_config"
+
+    case $mode in
+        edit)
+            ask_secret pw "Password for $host"
+            keyring_store "$host" "$pw"
+            printf 'Stored in the keyring.\n' >&2
+            if [[ -z ${ssh_keyring[$host]:-} ]]; then
+                if add_keyring_marker "$host"; then
+                    printf 'Marked %s in %s (backup: .bak).\n' "$host" \
+                        "$(tilde_path "${ssh_host_file[$host]}")" >&2
+                else
+                    warn "could not mark '$host' in your ssh config; add this line to its Host block:"
+                    printf '    %s\n' "$KEYRING_MARKER" >&2
+                fi
+            fi
+            ;;
+        remove)
+            keyring_clear "$host" || die "no password stored for '$host'"
+            printf 'Removed from the keyring.\n' >&2
+            ;;
+        print|copy)
+            pw=$(keyring_lookup "$host") && [[ -n $pw ]] || die "no password stored for '$host'"
+            if [[ $mode == print ]]; then
+                printf '%s\n' "$pw"
+            else
+                clipboard_copy "$pw"
+            fi
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# new: add an SSH access step by step.
+# ---------------------------------------------------------------------------
+
+new_usage() {
+    cat <<EOF
+Usage: $PROG new
+
+Add an SSH access step by step: name, address, user, port and how to log in
+(an existing key, a new key file, or a password kept in the keyring).
+Nothing is written until you confirm the summary.
+
+The entry goes to HOSTS_FILE (default ~/.ssh/config.d/script-selector.conf)
+and new key files to KEYS_DIR (default ~/.ssh/keys), both set in the config file.
+EOF
+}
+
+is_private_key() {
+    local first
+    IFS= read -r first < "$1" 2>/dev/null || return 1
+    [[ $first == "-----BEGIN "*"PRIVATE KEY-----" ]]
+}
+
+# Append NAME to an existing shared "Host a b ..." block for KEY in FILE, if any.
+join_shared_block() {
+    local name=$1 key=$2 file=$3 n
+    [[ -f $file ]] || return 1
+    n=$(awk -v k1="$key" -v k2="$(tilde_path "$key")" '
+        tolower($1) == "host" { line = NR; names = NF - 1; next }
+        tolower($1) == "identityfile" && ($2 == k1 || $2 == k2) && names > 1 { print line; exit }
+    ' "$file")
+    [[ -n $n ]] || return 1
+    sed -i "${n}s/\$/ $name/" "$file"
+}
+
+cmd_new() {
+    [[ ${1:-} == -h ]] && { new_usage; exit 0; }
+    (( $# == 0 )) || die "new: takes no arguments (see '$PROG new -h')"
+    [[ $ssh_config == none ]] || collect_ssh_hosts "$ssh_config"
+
+    local name host user port auth key="" src="" move=1 pw="" k i
+    while true; do
+        ask name "Name for this access (e.g. qa-shop)"
+        if [[ ! $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            warn "use letters, digits, '.', '_' or '-'"
+        elif [[ -n ${ssh_seen_hosts[$name]:-} ]]; then
+            warn "'$name' already exists in your ssh config"
+        else
+            break
+        fi
+    done
+    while true; do
+        ask host "IP or hostname"
+        [[ -n $host && $host != *[[:space:]]* ]] && break
+        warn "enter one IP or hostname"
+    done
+    ask user "User (empty: your local user)"
+    while true; do
+        ask port "Port" 22
+        [[ $port =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 )) && break
+        warn "enter a port between 1 and 65535"
+    done
+
+    # Known keys: files in KEYS_DIR plus every IdentityFile already in use.
+    local -a known=()
+    local -A listed=()
+    if [[ -d $keys_dir ]]; then
+        while IFS= read -r -d '' k; do
+            is_private_key "$k" && { known+=("$k"); listed[$k]=1; }
+        done < <(find "$keys_dir" -maxdepth 1 -type f ! -name '*.pub' -print0 | LC_ALL=C sort -z)
+    fi
+    for k in "${!ssh_key_use[@]}"; do
+        [[ -f $k && -z ${listed[$k]:-} ]] && { known+=("$k"); listed[$k]=1; }
+    done
+
+    printf '\nHow do you log in?\n' >&2
+    printf '  1) A key I already have (%d found)\n' "${#known[@]}" >&2
+    printf '  2) A new key file (.pem) I just received\n' >&2
+    printf '  3) A password, kept in the keyring\n' >&2
+    printf '  4) Nothing to set: ssh asks for the password, or uses ssh-agent\n' >&2
+    while true; do
+        ask auth "Choice" 1
+        [[ $auth =~ ^[1-4]$ ]] && break
+        warn "choose 1-4"
+    done
+
+    case $auth in
+        1)
+            (( ${#known[@]} > 0 )) || die "no keys found in $(tilde_path "$keys_dir"); run '$PROG new' again and choose 2"
+            for i in "${!known[@]}"; do
+                printf '  %d) %s  (used by %d host(s))\n' "$((i + 1))" \
+                    "$(tilde_path "${known[i]}")" "${ssh_key_use[${known[i]}]:-0}" >&2
+            done
+            while true; do
+                ask i "Key"
+                [[ $i =~ ^[0-9]+$ ]] && (( i >= 1 && i <= ${#known[@]} )) && break
+                warn "choose 1-${#known[@]}"
+            done
+            key=${known[i - 1]}
+            ;;
+        2)
+            while true; do
+                ask src "Path of the key file"
+                src=$(expand_tilde "$src")
+                if [[ ! -f $src ]]; then
+                    warn "file not found: $src"
+                elif ! is_private_key "$src"; then
+                    warn "that does not look like a private key"
+                else
+                    break
+                fi
+            done
+            src=$(realpath -- "$src")
+            key=$keys_dir/${src##*/}
+            if [[ $src == "$key" ]]; then
+                src=""                      # already in place
+            elif [[ -e $key ]]; then
+                cmp -s -- "$src" "$key" ||
+                    die "a different key named ${key##*/} already exists in $(tilde_path "$keys_dir"); rename the file first"
+                printf 'This key is already in %s; using that copy.\n' "$(tilde_path "$keys_dir")" >&2
+                src=""
+            else
+                confirm "Move it to $(tilde_path "$keys_dir") so no copy stays behind? (no = copy)" y || move=0
+            fi
+            ;;
+        3)
+            keyring_require
+            command -v sshpass >/dev/null || warn "sshpass is not installed (sudo apt install sshpass); the menu needs it to log in with the stored password"
+            ask_secret pw "Password"
+            ;;
+    esac
+
+    # Build the entry and show what will happen.
+    local block shared=0
+    block=$(
+        printf '\nHost %s\n    HostName %s\n' "$name" "$host"
+        [[ -n $user ]] && printf '    User %s\n' "$user"
+        [[ $port != 22 ]] && printf '    Port %s\n' "$port"
+        if [[ $auth == 3 ]]; then
+            printf '    PreferredAuthentications password,keyboard-interactive\n'
+            printf '    %s\n' "$KEYRING_MARKER"
+        fi
+    )
+    printf '\nSummary\n' >&2
+    if [[ -n $src ]]; then
+        if (( move )); then
+            printf '  - move %s to %s (mode 600)\n' "$(tilde_path "$src")" "$(tilde_path "$key")" >&2
+        else
+            printf '  - copy %s to %s (mode 600)\n' "$(tilde_path "$src")" "$(tilde_path "$key")" >&2
+        fi
+    fi
+    [[ $auth == 3 ]] && printf '  - store the password in the keyring\n' >&2
+    printf '  - append to %s:\n%s\n' "$(tilde_path "$hosts_file")" "$block" >&2
+    if [[ -n $key ]]; then
+        printf '    IdentityFile %s\n    IdentitiesOnly yes\n' "$(tilde_path "$key")" >&2
+        printf '    (or, if this key already has a shared block there, %s is added to it)\n' "$name" >&2
+    fi
+    printf '\n' >&2
+    confirm "Write it?" y || die "cancelled; nothing was changed"
+
+    # Apply.
+    if [[ -n $src ]]; then
+        ( umask 077; mkdir -p -- "$keys_dir" )
+        if (( move )); then mv -- "$src" "$key"; else cp -- "$src" "$key"; fi
+        chmod 600 -- "$key"
+    fi
+    ( umask 077; mkdir -p -- "$(dirname -- "$hosts_file")" )
+    [[ -e $hosts_file ]] || ( umask 077; : > "$hosts_file" )
+    if [[ -n $key ]] && join_shared_block "$name" "$key" "$hosts_file"; then
+        shared=1
+    fi
+    {
+        printf '%s\n' "$block"
+        if [[ -n $key ]] && (( ! shared )); then
+            printf '    IdentityFile %s\n    IdentitiesOnly yes\n' "$(tilde_path "$key")"
+        fi
+    } >> "$hosts_file"
+    if [[ $auth == 3 ]]; then
+        keyring_store "$name" "$pw"
+    fi
+    printf 'Added %s to %s%s.\n' "$name" "$(tilde_path "$hosts_file")" \
+        "$( (( shared )) && printf ' (joined the shared block of its key)')" >&2
+
+    if [[ -n $src ]] && ssh-keygen -y -P '' -f "$key" >/dev/null 2>&1; then
+        if confirm "This key has no passphrase. Add one now (recommended)?" n; then
+            ssh-keygen -p -f "$key"
+        fi
+    fi
+    ensure_included "$hosts_file"
+    printf 'Connect with: %s %s   (or: ssh %s)\n' "$PROG" "$name" "$name" >&2
+}
+
 main() {
     local opt_dir="" list_only=0 no_fzf=0 opt filter="" cmd=""
-    if [[ ${1:-} == import ]]; then
-        cmd=import
-        shift
-    fi
+    case ${1:-} in
+        import|new|pass) cmd=$1; shift ;;
+    esac
     while [[ -z $cmd ]] && getopts ":d:lnhV" opt; do
         case $opt in
             d) opt_dir=$OPTARG ;;
@@ -450,8 +867,11 @@ main() {
     scripts_dir=${scripts_dir%/}
     ssh_config=$(expand_tilde "${cfg_ssh_config:-$HOME/.ssh/config}")
 
-    if [[ $cmd == import ]]; then
-        cmd_import "$@"
+    hosts_file=$(expand_tilde "${cfg_hosts_file:-$HOME/.ssh/config.d/script-selector.conf}")
+    keys_dir=$(expand_tilde "${cfg_keys_dir:-$HOME/.ssh/keys}")
+    keys_dir=${keys_dir%/}
+    if [[ -n $cmd ]]; then
+        "cmd_$cmd" "$@"
         exit 0
     fi
     (( $# <= 1 )) || die "too many arguments (see -h)"
@@ -498,5 +918,5 @@ main() {
     run_entry "$picked"
 }
 
-scripts_dir="" ssh_config="" view=() picked=""
+scripts_dir="" ssh_config="" hosts_file="" keys_dir="" view=() picked=""
 main "$@"

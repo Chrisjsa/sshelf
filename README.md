@@ -7,12 +7,19 @@ Pick an entry and it runs the script or opens the SSH session.
 
 - Lists every `*.sh` under a scripts folder. Subfolders work as groups (`prod/web`, `qa/api`).
 - Adds every concrete `Host` from `~/.ssh/config` (and its `Include` files) under the `ssh/` group.
+- Adds new SSH accesses step by step with `menu.sh new`: existing key, new `.pem`, or a password kept in the desktop keyring.
+- Recovers a stored password with `menu.sh pass` (copied to the clipboard, cleared after 30 s).
 - Converts one-line access scripts into `~/.ssh/config` entries with `menu.sh import`.
 - Uses [fzf](https://github.com/junegunn/fzf) when it is installed, a numbered menu otherwise.
 - Reads its settings from a flag, an environment variable or a config file. You never edit the script.
 - Passes `shellcheck` and has a [bats](https://github.com/bats-core/bats-core) test suite.
 
-Requires Bash 4+ and GNU coreutils/findutils (any modern Linux).
+Requires Bash 4+ and GNU coreutils/findutils (any modern Linux). Password logins also need
+`sshpass`, `secret-tool` and a clipboard tool:
+
+```bash
+sudo apt install sshpass libsecret-tools wl-clipboard   # xclip instead of wl-clipboard on X11
+```
 
 ## Install
 
@@ -39,6 +46,8 @@ It is read as plain `KEY=value` lines and is never executed:
 SCRIPTS_DIR=~/scripts       # folder with your *.sh scripts
 SSH_CONFIG=~/.ssh/config    # "none" hides SSH hosts
 USE_FZF=auto                # auto | never
+HOSTS_FILE=~/.ssh/config.d/script-selector.conf   # where "new" writes
+KEYS_DIR=~/.ssh/keys        # where "new" keeps key files
 ```
 
 Host patterns such as `Host *` or `Host db-??` are skipped. `Include` directives are followed the same way OpenSSH does.
@@ -47,6 +56,8 @@ Host patterns such as `Host *` or `Host db-??` are skipped. `Include` directives
 
 ```text
 menu.sh [-d DIR] [-l] [-n] [FILTER]
+menu.sh new
+menu.sh pass [-p | -e | -r] HOST
 menu.sh import [-o FILE] [-k KEYS_DIR] [DIR]
 
   FILTER   an exact name runs it directly; anything else filters the menu
@@ -90,6 +101,48 @@ $ menu.sh lab-01        # exact name: runs `ssh lab-01` straight away
 
 Scripts run with `bash`, from the scripts folder as the working directory.
 
+## Add an access: `menu.sh new`
+
+```console
+$ menu.sh new
+Name for this access (e.g. qa-shop): qa-shop
+IP or hostname: 192.0.2.50
+User (empty: your local user): ops
+Port [22]: 2222
+
+How do you log in?
+  1) A key I already have (2 found)
+  2) A new key file (.pem) I just received
+  3) A password, kept in the keyring
+  4) Nothing to set: ssh asks for the password, or uses ssh-agent
+Choice [1]: 3
+Password: ********
+```
+
+It shows a summary and writes nothing until you confirm. Then:
+
+- **Existing key**: lists the keys in `KEYS_DIR` and the ones your ssh config already uses, with how
+  many hosts use each. If that key already has a shared block, the new host joins it.
+- **New `.pem`**: checks it is a private key, moves it to `~/.ssh/keys` with mode `600` (so no copy
+  stays in Downloads), and offers to add a passphrase.
+- **Password**: stored in the desktop keyring (GNOME Keyring / libsecret), never in a file. The
+  entry gets a `# script-selector: keyring` marker. The menu then logs in through `sshpass`, passing
+  the password in an environment variable, so it never appears on a command line or in `ps`.
+  A plain `ssh qa-shop` still works, but it asks for the password.
+- If `~/.ssh/config` does not include `HOSTS_FILE` yet, it offers to add the `Include` line at the top
+  and keeps a backup.
+
+## Stored passwords: `menu.sh pass`
+
+```bash
+menu.sh pass qa-shop      # copy to the clipboard, cleared after 30 s
+menu.sh pass -p qa-shop   # print it
+menu.sh pass -e legacy    # store or replace it, and mark the host for the menu
+menu.sh pass -r qa-shop   # remove it
+```
+
+`pass -e` is also how you move an imported `sshpass` host to the keyring.
+
 ## Import access scripts into `~/.ssh/config`
 
 If you keep one script per host (`ssh -i key.pem user@host -p 2222`), `import` turns them
@@ -122,7 +175,7 @@ Host app-01 app-02
 ```
 
 - Hosts that share a key get one common block, so a key rotation is a one-line change.
-- Passwords used with `sshpass` are **never copied**. The host is marked so you can move it to a key (`ssh-copy-id`).
+- Passwords used with `sshpass` are **never copied**. The host is marked, and `menu.sh pass -e <host>` moves it to the keyring.
 - `-k ~/.ssh/keys` points `IdentityFile` at a new keys folder, once you have moved the keys there.
 - Scripts that do more than connect (tunnels, remote commands, variables) are skipped and listed, never guessed.
 - An existing output file is never overwritten.
