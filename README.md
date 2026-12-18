@@ -184,7 +184,23 @@ A script can also declare its arguments, and the menu then asks for them:
   the command line, where your shell handles the quotes.
 - SSH hosts take no arguments. Use `ssh HOST COMMAND` to run something remotely.
 
-Scripts run with `bash`, from the scripts folder as the working directory.
+### How scripts run
+
+Scripts run from the scripts folder as the working directory, with the interpreter their first line
+names:
+
+| First line                | Runs with                                                      |
+|---------------------------|----------------------------------------------------------------|
+| none                      | `bash`                                                         |
+| `#!/bin/sh`               | `sh`, so a POSIX script behaves the same as when you run it    |
+| `#!/usr/bin/env python3`  | Python (any language works, as long as the file ends in `.sh`) |
+| `#!/bin/bash -e`          | `bash -e`: the option is kept                                  |
+
+- An executable script is run directly. Otherwise the interpreter is called on the file, so
+  `chmod +x` is not needed.
+- A `#!` line saved with Windows line endings still works.
+- A missing interpreter gives a clear message, such as `'python3' is not installed`, instead of a
+  cryptic error.
 
 ## Add an access: `sshelf new`
 

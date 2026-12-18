@@ -17,7 +17,7 @@
 set -euo pipefail
 
 readonly PROG=${0##*/}
-readonly VERSION="3.4.0"
+readonly VERSION="3.5.0"
 
 usage() {
     cat <<EOF
@@ -48,6 +48,8 @@ with one type only, or with a FILTER, it goes straight to the entries.
         # type: access
         # summary: Restart the API on the QA server
     and "# args: SERVICE [--dry-run]" makes the menu ask for arguments.
+  - Scripts run with the interpreter on their "#!" line (bash without one),
+    from the scripts directory.
 
 Options:
   -d DIR          Scripts directory (overrides env and config file).
@@ -311,6 +313,38 @@ connect_ssh() {
     exec ssh -- "$host"
 }
 
+# Run a script the way its first line asks:
+#   * executable with "#!"  -> executed directly (the kernel reads the shebang)
+#   * not executable, "#!"  -> the shebang's interpreter is run on it
+#   * no "#!"               -> bash
+run_script() {   # run_script FILE ARGS...
+    local file=$1 raw="" first line interp arg
+    shift
+    IFS= read -r raw < "$file" || true
+    first=${raw%$'\r'}                         # scripts saved with Windows line endings
+    if [[ $first != '#!'* ]]; then
+        exec bash -- "$file" "$@"
+    fi
+    line=$(trim "${first#'#!'}")
+    interp=${line%%[[:space:]]*}
+    arg=$(trim "${line#"$interp"}")         # Linux passes the rest as one argument
+    if [[ -z $interp ]]; then
+        die "${file##*/}: empty #! line"
+    elif [[ $interp == */* && ! -x $interp ]]; then
+        die "${file##*/}: interpreter not found: $interp (from its #! line)"
+    elif [[ ${interp##*/} == env && -n $arg && $arg != -* ]] && ! command -v "$arg" >/dev/null; then
+        die "${file##*/}: '$arg' is not installed (from its #! line)"
+    fi
+    # The kernel would see "bash\r" on a Windows-style line, so only run directly without it.
+    if [[ -x $file && $raw == "$first" ]]; then
+        exec "$file" "$@"
+    fi
+    if [[ -n $arg ]]; then
+        exec "$interp" "$arg" "$file" "$@"
+    fi
+    exec "$interp" "$file" "$@"
+}
+
 # run_entry INDEX [ask]: with "ask" (picked from the menu), scripts with an
 # "# args:" header prompt for arguments, and entries that are not accesses
 # confirm first. Arguments after "--" (task_args) go to scripts only.
@@ -334,7 +368,7 @@ run_entry() {
     case ${kinds[i]} in
         script)
             cd -- "$scripts_dir"
-            exec bash -- "${targets[i]}" "${task_args[@]}"
+            run_script "${targets[i]}" "${task_args[@]}"
             ;;
         ssh)
             connect_ssh "${targets[i]}"

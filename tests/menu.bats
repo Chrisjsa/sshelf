@@ -899,3 +899,56 @@ arg=[two words]" ]
     [[ "$output" != *"Arguments"* ]]
     [[ "$output" == *"ran backup"* ]]
 }
+
+# --- shebang ---------------------------------------------------------------
+
+which_shell='if [ -n "$BASH_VERSION" ]; then echo "shell=bash"; else echo "shell=other"; fi'
+
+@test "a script without #! runs with bash" {
+    printf '%s\n' "$which_shell" > "$HOME/scripts/plain.sh"
+    run "$MENU" plain
+    [ "$output" = "shell=bash" ]
+}
+
+@test "a #!/bin/sh script runs with sh, executable or not" {
+    command -v sh >/dev/null || skip "no sh"
+    [ "$(readlink -f "$(command -v sh)")" != "$(readlink -f "$(command -v bash)")" ] || skip "sh is bash here"
+    printf '#!/bin/sh\n%s\n' "$which_shell" > "$HOME/scripts/posix.sh"
+    run "$MENU" posix
+    [ "$output" = "shell=other" ]
+    chmod +x "$HOME/scripts/posix.sh"
+    run "$MENU" posix
+    [ "$output" = "shell=other" ]
+}
+
+@test "#!/usr/bin/env python3 runs Python, with arguments and from the scripts folder" {
+    command -v python3 >/dev/null || skip "no python3"
+    printf '#!/usr/bin/env python3\n# summary: Python task\nimport os, sys\nprint("py", sys.argv[1:], os.getcwd())\n' > "$HOME/scripts/report.sh"
+    run "$MENU" report -- a 'b c'
+    [ "$output" = "py ['a', 'b c'] $HOME/scripts" ]
+}
+
+@test "a shebang with an argument passes it as one argument" {
+    printf '#!/bin/bash -e\nfalse\necho "not reached"\n' > "$HOME/scripts/strict.sh"
+    run "$MENU" strict
+    [ "$status" -ne 0 ]
+    [[ "$output" != *"not reached"* ]]
+}
+
+@test "Windows line endings in the #! line still work" {
+    printf '#!/bin/bash\r\necho "crlf ok"\n' > "$HOME/scripts/win.sh"
+    chmod +x "$HOME/scripts/win.sh"
+    run "$MENU" win
+    [ "$output" = "crlf ok" ]
+}
+
+@test "a missing interpreter is a clear error" {
+    printf '#!/opt/nowhere/interp\necho x\n' > "$HOME/scripts/broken.sh"
+    run "$MENU" broken
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"broken.sh: interpreter not found: /opt/nowhere/interp"* ]]
+    printf '#!/usr/bin/env no-such-lang\necho x\n' > "$HOME/scripts/broken.sh"
+    run "$MENU" broken
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"'no-such-lang' is not installed"* ]]
+}
