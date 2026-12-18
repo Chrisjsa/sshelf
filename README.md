@@ -5,8 +5,10 @@
 Your SSH accesses on one shelf: a small Bash launcher that puts your shell scripts and your SSH
 hosts in one menu. Pick an entry and it runs the script or opens the SSH session.
 
-- Lists every `*.sh` under a scripts folder. Subfolders work as groups (`prod/web`, `qa/api`).
-- Adds every concrete `Host` from `~/.ssh/config` (and its `Include` files) under the `ssh/` group.
+- Lists every `*.sh` under a scripts folder (`prod/web`, `qa/api`), and every concrete `Host` from
+  `~/.ssh/config` and its `Include` files (`ssh/lab-01`).
+- Asks for the type first (accesses, then one type per folder), so long lists stay short. Accesses run
+  at once; other scripts ask before running.
 - Adds new SSH accesses step by step with `sshelf new`: existing key, new `.pem`, or a password kept in the desktop keyring.
 - Recovers a stored password with `sshelf pass` (copied to the clipboard, cleared after 30 s).
 - Converts one-line access scripts into `~/.ssh/config` entries with `sshelf import`.
@@ -66,6 +68,7 @@ It is read as plain `KEY=value` lines and is never executed:
 SCRIPTS_DIR=~/scripts       # folder with your *.sh scripts
 SSH_CONFIG=~/.ssh/config    # "none" hides SSH hosts
 USE_FZF=auto                # auto | never
+MENU=grouped                # grouped (type first) | flat (one list)
 HOSTS_FILE=~/.ssh/config.d/sshelf.conf   # where "new" writes
 KEYS_DIR=~/.ssh/keys        # where "new" keeps key files
 HIDE_HOSTS=github.com* gitlab.com*   # hosts kept out of the menu (globs); -a shows them
@@ -76,12 +79,13 @@ Host patterns such as `Host *` or `Host db-??` are skipped. `Include` directives
 ## Usage
 
 ```text
-sshelf [-d DIR] [-l] [-n] [FILTER]
+sshelf [-d DIR] [-t TYPE] [-l] [-n] [-a] [FILTER]
 sshelf new
 sshelf pass [-p | -e | -r] HOST
 sshelf import [-o FILE] [-k KEYS_DIR] [DIR]
 
   FILTER   an exact name runs it directly; anything else filters the menu
+  -t TYPE  open the menu (or -l) at one type
   -l       list entries and exit
   -n       numbered menu even if fzf is installed
   -a       also show hosts hidden with HIDE_HOSTS
@@ -109,17 +113,38 @@ Host lab-01
 
 ```console
 $ sshelf -n
-1) backup
-2) prod/db-tunnel
-3) prod/web
-4) qa/api
-5) ssh/bastion
-6) ssh/lab-01
-Select [1-6] or q to quit: 5
+1) access (2)
+2) prod (2)
+3) qa (1)
+4) tasks (1)
+Type [1-4] or q to quit: 2
+1) prod/db-tunnel  Tunnel to the production database
+2) prod/web
+prod [1-2] or b to go back, q to quit: 2
+Run prod/web? [y/N] y
 
-$ sshelf prod          # only the prod group
-$ sshelf lab-01        # exact name: runs `ssh lab-01` straight away
+$ sshelf -t access     # straight to the SSH hosts
+$ sshelf prod          # a filter skips the type step: one list of matches
+$ sshelf lab-01        # exact name: runs `ssh lab-01` straight away, no questions
 ```
+
+### Types
+
+- SSH hosts are always of type `access`.
+- A script's type is its first-level folder (`prod/web.sh` is `prod`). Scripts at the top level are
+  `tasks`.
+- Two optional lines near the top of a script override the type and add a description for the menu:
+
+  ```bash
+  #!/usr/bin/env bash
+  # type: access
+  # summary: Tunnel to the production database
+  ```
+
+- Entries of type `access` run as soon as you pick them. Every other type asks `Run …? [y/N]` first,
+  so a slip of the finger does not restart a service. Running one by its exact name does not ask.
+- With a single type, or with a filter, the type step is skipped. `MENU=flat` turns it off for good.
+- In fzf, Esc on the entry list goes back to the types.
 
 Scripts run with `bash`, from the scripts folder as the working directory.
 

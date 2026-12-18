@@ -3,8 +3,11 @@
 # sshelf - pick and run a script or an SSH host from one menu.
 #
 # Entries come from two sources:
-#   * *.sh files under the scripts directory (subfolders become groups)
-#   * concrete Host entries of the SSH config, Include files too ("ssh" group)
+#   * *.sh files under the scripts directory
+#   * concrete Host entries of the SSH config, Include files too
+#
+# Every entry has a type, and the menu asks for the type first ("access",
+# then one per first-level folder; "# type:" in a script overrides it).
 #
 # "sshelf import" converts one-line access scripts into ssh config entries.
 #
@@ -14,7 +17,7 @@
 set -euo pipefail
 
 readonly PROG=${0##*/}
-readonly VERSION="3.2.0"
+readonly VERSION="3.3.0"
 
 usage() {
     cat <<EOF
@@ -34,8 +37,18 @@ Pick a script or SSH host and run it.
   FILTER          Exact name runs it directly (e.g. "prod/web" or "web");
                   anything else filters the menu (case-insensitive substring).
 
+The menu first asks for a type ("access (12)", "tasks (4)"), then the entry;
+with one type only, or with a FILTER, it goes straight to the entries.
+  - SSH hosts and scripts of type "access" run as soon as you pick them.
+  - Other scripts ask before running (not when run by exact name).
+  - A script's type is its first-level folder ("tasks" at the top level);
+    a header line overrides it, and another one describes it in the menu:
+        # type: access
+        # summary: Restart the API on the QA server
+
 Options:
   -d DIR          Scripts directory (overrides env and config file).
+  -t TYPE         Open the menu (or -l) at TYPE.
   -a              Also show hosts hidden with HIDE_HOSTS.
   -l              List entries and exit.
   -n              Never use fzf; show the numbered menu.
@@ -49,6 +62,7 @@ Config file: \${SSHELF_CONFIG:-\${XDG_CONFIG_HOME:-~/.config}/sshelf/config}
   SCRIPTS_DIR=~/scripts       # folder with your *.sh scripts
   SSH_CONFIG=~/.ssh/config    # "none" disables SSH hosts
   USE_FZF=auto                # auto | never
+  MENU=grouped                # grouped (type first) | flat (one list)
   HOSTS_FILE=~/.ssh/config.d/sshelf.conf   # where "new" writes
   KEYS_DIR=~/.ssh/keys        # where "new" keeps key files
   HIDE_HOSTS=github.com* gitlab.com*   # hosts kept out of the menu (globs)
@@ -93,7 +107,7 @@ config_path() {
 }
 
 # Read KEY=value pairs without sourcing the file (it is data, not code).
-cfg_scripts_dir="" cfg_ssh_config="" cfg_use_fzf="" cfg_hosts_file="" cfg_keys_dir="" cfg_hide_hosts=""
+cfg_scripts_dir="" cfg_ssh_config="" cfg_use_fzf="" cfg_hosts_file="" cfg_keys_dir="" cfg_hide_hosts="" cfg_menu=""
 read_config() {
     local file=$1 line key value
     [[ -r $file ]] || return 0
@@ -115,23 +129,46 @@ read_config() {
             HOSTS_FILE)  cfg_hosts_file=$value ;;
             KEYS_DIR)    cfg_keys_dir=$value ;;
             HIDE_HOSTS)  cfg_hide_hosts=$value ;;
+            MENU)        cfg_menu=$value ;;
             *)           warn "$file: unknown key '$key'" ;;
         esac
     done < "$file"
 }
 
 # Entry tables: parallel arrays indexed together.
-labels=() kinds=() targets=()
+labels=() kinds=() targets=() types=() summaries=()
 
-add_entry() { labels+=("$1"); kinds+=("$2"); targets+=("$3"); }
+readonly ACCESS_TYPE=access
+
+add_entry() {   # add_entry LABEL KIND TARGET TYPE [SUMMARY]
+    labels+=("$1"); kinds+=("$2"); targets+=("$3"); types+=("$4"); summaries+=("${5:-}")
+}
+
+# "# type: X" and "# summary: text" among the first 20 lines of a script.
+script_header() {   # script_header FILE -> sets hdr_type, hdr_summary
+    local line n=0
+    hdr_type="" hdr_summary=""
+    while IFS= read -r line && (( n++ < 20 )); do
+        if [[ $line =~ ^#[[:space:]]*type:[[:space:]]*([A-Za-z0-9_-]+) ]]; then
+            hdr_type=${BASH_REMATCH[1],,}
+        elif [[ $line =~ ^#[[:space:]]*summary:[[:space:]]*(.*[^[:space:]]) ]]; then
+            hdr_summary=${BASH_REMATCH[1]}
+        fi
+    done < "$1"
+}
 
 collect_scripts() {
-    local dir=$1 self path rel
+    local dir=$1 self path rel type
     self=$(realpath -- "${BASH_SOURCE[0]}" 2>/dev/null || true)
     while IFS= read -r -d '' path; do
         [[ -n $self && $(realpath -- "$path") == "$self" ]] && continue
         rel=${path#"$dir"/}
-        add_entry "${rel%.sh}" script "$path"
+        script_header "$path"
+        type=$hdr_type
+        if [[ -z $type ]]; then
+            if [[ $rel == */* ]]; then type=${rel%%/*}; type=${type,,}; else type=tasks; fi
+        fi
+        add_entry "${rel%.sh}" script "$path" "$type" "$hdr_summary"
     done < <(find -L "$dir" -mindepth 1 -name '.*' -prune -o \
                   -type f -name '*.sh' -print0 | LC_ALL=C sort -z)
 }
@@ -188,7 +225,7 @@ parse_ssh_file() {
                     [[ -n ${ssh_seen_hosts[$name]:-} ]] && continue
                     ssh_seen_hosts[$name]=1
                     ssh_host_file[$name]=$file
-                    is_hidden "$name" || add_entry "ssh/$name" ssh "$name"
+                    is_hidden "$name" || add_entry "ssh/$name" ssh "$name" "$ACCESS_TYPE"
                 done
                 ;;
             match)
@@ -268,8 +305,11 @@ connect_ssh() {
     exec ssh -- "$host"
 }
 
-run_entry() {
+run_entry() {   # run_entry INDEX [ask]: "ask" confirms entries that are not accesses
     local i=$1
+    if [[ ${2:-} == ask && ${types[i]} != "$ACCESS_TYPE" ]]; then
+        confirm "Run ${labels[i]}?" n || exit 0
+    fi
     case ${kinds[i]} in
         script)
             cd -- "$scripts_dir"
@@ -281,34 +321,106 @@ run_entry() {
     esac
 }
 
+# Menu lines for the entries in view: "label" plus its summary, if any.
+entry_lines() {
+    local i width=0
+    for i in "${view[@]}"; do (( ${#labels[i]} > width )) && width=${#labels[i]}; done
+    for i in "${view[@]}"; do
+        if [[ -n ${summaries[i]} ]]; then
+            printf '%-*s  %s\n' "$width" "${labels[i]}" "${summaries[i]}"
+        else
+            printf '%s\n' "${labels[i]}"
+        fi
+    done
+}
+
+# pick_fzf PROMPT LINE... -> picked = 0-based position; returns 1 on Esc
 pick_fzf() {
-    local choice
-    choice=$(for i in "${!view[@]}"; do
-                 printf '%s\t%s\n' "${view[i]}" "${labels[view[i]]}"
-             done | fzf --delimiter=$'\t' --with-nth=2 --height=40% --reverse \
-                        --prompt='run> ') || exit 0
+    local prompt=$1 choice; shift
+    choice=$(for i in $(seq 1 $#); do printf '%s\t%s\n' "$((i - 1))" "${!i}"; done |
+             fzf --delimiter=$'\t' --with-nth=2 --height=40% --reverse \
+                 --prompt="$prompt> ") || return 1
     picked=${choice%%$'\t'*}
 }
 
+# pick_numbered BACK PROMPT LINE... -> picked = 0-based position; returns 1 on "b"
 pick_numbered() {
-    local n=${#view[@]} width=${#view[@]} i reply
-    width=${#width}
-    for i in "${!view[@]}"; do
-        printf '%*d) %s\n' "$width" "$((i + 1))" "${labels[view[i]]}" >&2
+    local back=$1 prompt=$2 n width i reply hint="q to quit"; shift 2
+    n=$#; width=${#n}
+    (( back )) && hint="b to go back, q to quit"
+    for (( i = 1; i <= n; i++ )); do
+        printf '%*d) %s\n' "$width" "$i" "${!i}" >&2
     done
     while true; do
-        printf 'Select [1-%d] or q to quit: ' "$n" >&2
+        printf '%s [1-%d] or %s: ' "$prompt" "$n" "$hint" >&2
         IFS= read -r reply || { printf '\n' >&2; exit 0; }
         reply=$(trim "$reply")
         case $reply in
             q|Q) exit 0 ;;
+            b|B) (( back )) && return 1 ;;
             ''|*[!0-9]*) ;;
             *) if (( 10#$reply >= 1 && 10#$reply <= n )); then
-                   picked=${view[10#$reply - 1]}
-                   return
+                   picked=$((10#$reply - 1))
+                   return 0
                fi ;;
         esac
         warn "invalid choice: '$reply'"
+    done
+}
+
+# pick BACK PROMPT LINE...: fzf when usable, numbered menu otherwise.
+# Esc in fzf goes back when BACK is 1 and quits otherwise.
+pick() {
+    local back=$1
+    if (( use_fzf )); then
+        shift
+        pick_fzf "$@" && return 0
+        (( back )) && return 1
+        exit 0
+    fi
+    pick_numbered "$@"
+}
+
+# Types present in view, "access" first, then alphabetical; sets type_names/type_counts.
+view_types() {
+    local i t
+    local -A count=()
+    type_names=() type_counts=()
+    for i in "${view[@]}"; do count[${types[i]}]=$(( ${count[${types[i]}]:-0} + 1 )); done
+    [[ -n ${count[$ACCESS_TYPE]:-} ]] && type_names+=("$ACCESS_TYPE")
+    while IFS= read -r t; do
+        [[ -n $t && $t != "$ACCESS_TYPE" ]] && type_names+=("$t")
+    done < <(printf '%s\n' "${!count[@]}" | LC_ALL=C sort)
+    for t in "${type_names[@]}"; do type_counts+=("${count[$t]}"); done
+}
+
+# The interactive menu over view: type first (when grouped and there are
+# several types), then the entry. Sets picked to an entry index.
+run_menu() {
+    local grouped=$1 all=("${view[@]}") lines=() t i back=0
+    local -a chosen
+    view_types
+    if (( ! grouped )) || (( ${#type_names[@]} < 2 )); then
+        mapfile -t lines < <(entry_lines)
+        pick 0 Select "${lines[@]}"
+        picked=${view[picked]}
+        return
+    fi
+    while true; do
+        view=("${all[@]}")
+        lines=()
+        for i in "${!type_names[@]}"; do lines+=("${type_names[i]} (${type_counts[i]})"); done
+        pick 0 Type "${lines[@]}"
+        t=${type_names[picked]}
+        chosen=()
+        for i in "${all[@]}"; do [[ ${types[i]} == "$t" ]] && chosen+=("$i"); done
+        view=("${chosen[@]}")
+        mapfile -t lines < <(entry_lines)
+        back=1
+        if pick "$back" "$t" "${lines[@]}"; then
+            picked=${view[picked]}
+            return
+        fi
     done
 }
 
@@ -1677,15 +1789,16 @@ TOOLS
 }
 
 main() {
-    local opt_dir="" list_only=0 no_fzf=0 opt filter="" cmd=""
+    local opt_dir="" list_only=0 no_fzf=0 opt filter="" cmd="" only_type=""
     case ${1:-} in
         import|new|pass|backup|restore|share) cmd=$1; shift ;;
         etc-hosts) cmd=etc_hosts; shift ;;
         doctor) cmd=doctor; shift ;;
     esac
-    while [[ -z $cmd ]] && getopts ":d:alnhV" opt; do
+    while [[ -z $cmd ]] && getopts ":d:t:alnhV" opt; do
         case $opt in
             a) show_hidden=1 ;;
+            t) only_type=${OPTARG,,} ;;
             d) opt_dir=$OPTARG ;;
             l) list_only=1 ;;
             n) no_fzf=1 ;;
@@ -1729,6 +1842,11 @@ main() {
 
     (( ${#labels[@]} > 0 )) || die "nothing to show: no scripts in '$scripts_dir' and no SSH hosts"
 
+    case ${cfg_menu:-grouped} in
+        grouped|flat) ;;
+        *) warn "config: MENU must be grouped or flat, not '$cfg_menu'"; cfg_menu=grouped ;;
+    esac
+
     # Exact match on full label or last component runs directly.
     local i matches=()
     if [[ -n $filter ]]; then
@@ -1742,9 +1860,17 @@ main() {
 
     view=()
     for i in "${!labels[@]}"; do
+        [[ -n $only_type && ${types[i]} != "$only_type" ]] && continue
         [[ -z $filter || ${labels[i],,} == *"${filter,,}"* ]] && view+=("$i")
     done
-    (( ${#view[@]} > 0 )) || die "no entries match '$filter'"
+    if (( ${#view[@]} == 0 )); then
+        if [[ -n $only_type ]]; then
+            local known
+            known=$(printf '%s\n' "${types[@]}" | sort -u | paste -sd ' ')
+            die "no entries of type '$only_type' (types: $known)"
+        fi
+        die "no entries match '$filter'"
+    fi
 
     if (( list_only )); then
         for i in "${view[@]}"; do printf '%s\n' "${labels[i]}"; done
@@ -1754,12 +1880,14 @@ main() {
     picked=""
     if (( ! no_fzf )) && [[ ${SSHELF_NO_FZF:-${SCRIPT_SELECTOR_NO_FZF:-}} != 1 && ${cfg_use_fzf:-auto} != never ]] \
         && command -v fzf >/dev/null && [[ -t 0 && -t 1 ]]; then
-        pick_fzf
-    else
-        pick_numbered
+        use_fzf=1
     fi
-    run_entry "$picked"
+    local grouped=1
+    [[ ${cfg_menu:-grouped} == flat || -n $filter || -n $only_type ]] && grouped=0
+    run_menu "$grouped"
+    run_entry "$picked" ask
 }
 
 scripts_dir="" ssh_config="" hosts_file="" keys_dir="" view=() picked="" stage="" gpg_pass=()
+use_fzf=0 hdr_type="" hdr_summary="" type_names=() type_counts=()
 main "$@"

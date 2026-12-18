@@ -37,6 +37,11 @@ CFG
     export PATH="$HOME/bin:$PATH"
 }
 
+flat_menu() {
+    mkdir -p "$XDG_CONFIG_HOME/sshelf"
+    printf 'MENU=flat\n' >> "$XDG_CONFIG_HOME/sshelf/config"
+}
+
 @test "lists scripts and concrete ssh hosts, skipping hidden dirs and patterns" {
     run "$MENU" -l
     [ "$status" -eq 0 ]
@@ -49,6 +54,7 @@ ssh/lab-01" ]
 }
 
 @test "numbering is contiguous and the menu does not list itself" {
+    flat_menu
     cp "$MENU" "$HOME/scripts/sshelf"
     run bash -c "printf 'q\n' | '$HOME/scripts/sshelf' -n"
     [ "$status" -eq 0 ]
@@ -58,13 +64,16 @@ ssh/lab-01" ]
 }
 
 @test "numbered choice runs the script from the scripts directory" {
-    run bash -c "printf '1\n' | '$MENU' -n"
+    flat_menu
+    run bash -c "printf '1\ny\n' | '$MENU' -n"
     [ "$status" -eq 0 ]
+    [[ "$output" == *"Run backup?"* ]]
     [[ "$output" == *"ran backup in $HOME/scripts"* ]]
 }
 
 @test "invalid choices re-prompt instead of running anything" {
-    run bash -c "printf '0\n9\nabc\n2\n' | '$MENU' -n"
+    flat_menu
+    run bash -c "printf '0\n9\nabc\n2\ny\n' | '$MENU' -n"
     [ "$status" -eq 0 ]
     [[ "$output" == *"invalid choice: '0'"* ]]
     [[ "$output" == *"invalid choice: '9'"* ]]
@@ -93,8 +102,10 @@ ssh/lab-01" ]
 }
 
 @test "numbered choice connects to an ssh host" {
+    flat_menu
     run bash -c "printf '4\n' | '$MENU' -n"
     [[ "$output" == *"ssh -- bastion"* ]]
+    [[ "$output" != *"Run ssh/bastion?"* ]]
 }
 
 @test "no match is an error" {
@@ -760,4 +771,78 @@ CFG
     run "$MENU" doctor
     [[ "$output" == *"Summary: 0 problem(s), 0 warning(s)."* ]]
     [ "$status" -eq 0 ]
+}
+
+# --- types and the two-level menu ------------------------------------------
+
+@test "the menu asks for the type first: access, then folders, with counts" {
+    run bash -c "printf 'q\n' | '$MENU' -n"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"1) access (3)"*"2) prod (1)"*"3) qa (1)"*"4) tasks (1)"* ]]
+    [[ "$output" != *"ssh/bastion"* ]]
+}
+
+@test "picking a type lists its entries; an access connects without asking" {
+    run bash -c "printf '1\n3\n' | '$MENU' -n"
+    [[ "$output" == *"1) ssh/bastion"* ]]
+    [[ "$output" == *"ssh -- lab-01"* ]]
+    [[ "$output" != *"Run "* ]]
+}
+
+@test "other types ask before running, and no is the default" {
+    run bash -c "printf '2\n1\n\n' | '$MENU' -n"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Run prod/web? [y/N]"* ]]
+    [[ "$output" != *"ran prod web"* ]]
+    run bash -c "printf '2\n1\ny\n' | '$MENU' -n"
+    [[ "$output" == *"ran prod web"* ]]
+}
+
+@test "b goes back to the types" {
+    run bash -c "printf '1\nb\n4\n1\ny\n' | '$MENU' -n"
+    [[ "$output" == *"b to go back"* ]]
+    [[ "$output" == *"ran backup"* ]]
+}
+
+@test "a header sets the type and a summary shown in the menu" {
+    printf '#!/bin/bash\n# type: Access\n# summary: Tunnel to the QA database\necho tunnel\n' > "$HOME/scripts/qa/db-tunnel.sh"
+    run bash -c "printf '1\nq\n' | '$MENU' -n"
+    [[ "$output" == *"1) access (4)"* ]]
+    [[ "$output" =~ qa/db-tunnel\ +Tunnel\ to\ the\ QA\ database ]]
+    run bash -c "printf '1\n1\n' | '$MENU' -n"
+    [[ "$output" == *"tunnel"* ]]
+    [[ "$output" != *"Run qa/db-tunnel?"* ]]
+}
+
+@test "-t opens a type directly and filters -l; unknown types list the known ones" {
+    run "$MENU" -l -t access
+    [ "$output" = "ssh/bastion
+ssh/jump.example.test
+ssh/lab-01" ]
+    run bash -c "printf '1\ny\n' | '$MENU' -n -t prod"
+    [[ "$output" == *"ran prod web"* ]]
+    run "$MENU" -l -t nope
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"types: access prod qa tasks"* ]]
+}
+
+@test "a filter or a single type skips the type step; exact names never ask" {
+    run bash -c "printf '1\ny\n' | '$MENU' -n web"
+    [[ "$output" != *"(1)"* ]]
+    rm -rf "$HOME/scripts"
+    run bash -c "printf '1\n' | '$MENU' -n"
+    [[ "$output" == *"1) ssh/bastion"* ]]
+    [[ "$output" == *"ssh -- bastion"* ]]
+    run "$MENU" lab-01
+    [ "$output" = "ssh -- lab-01" ]
+}
+
+@test "MENU=flat keeps one list; a bad MENU value warns and falls back" {
+    flat_menu
+    run bash -c "printf 'q\n' | '$MENU' -n"
+    [[ "$output" == *"1) backup"* ]]
+    printf 'MENU=tree\n' > "$XDG_CONFIG_HOME/sshelf/config"
+    run bash -c "printf 'q\n' | '$MENU' -n"
+    [[ "$output" == *"MENU must be grouped or flat"* ]]
+    [[ "$output" == *"access (3)"* ]]
 }
