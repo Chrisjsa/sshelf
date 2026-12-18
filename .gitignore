@@ -1,0 +1,3 @@
+# Never commit backups or key material
+*.gpg
+*.pem

@@ -14,7 +14,7 @@
 set -euo pipefail
 
 readonly PROG=${0##*/}
-readonly VERSION="2.1.0"
+readonly VERSION="2.2.0"
 
 usage() {
     cat <<EOF
@@ -22,6 +22,8 @@ Usage: $PROG [options] [FILTER]
        $PROG new                                    add an SSH access step by step
        $PROG pass [-p|-e|-r] HOST                   keyring password of a host
        $PROG import [-o FILE] [-k KEYS_DIR] [DIR]   scripts -> ssh config entries
+       $PROG backup [-o FILE] [-s]                  encrypted backup of your accesses
+       $PROG restore BACKUP                         restore it on this computer
        (each command has its own -h)
 
 Pick a script or SSH host and run it.
@@ -842,10 +844,248 @@ cmd_new() {
     printf 'Connect with: %s %s   (or: ssh %s)\n' "$PROG" "$name" "$name" >&2
 }
 
+# ---------------------------------------------------------------------------
+# backup / restore: move your accesses to another computer in one encrypted file.
+# ---------------------------------------------------------------------------
+
+backup_usage() {
+    cat <<EOF
+Usage: $PROG backup [-o FILE] [-s] [--passphrase-file FILE]
+
+Pack your accesses into one file encrypted with gpg (AES-256):
+  - the Script Selector config file
+  - ~/.ssh/config and every file it includes (inside ~/.ssh)
+  - every key file it uses, plus the files in KEYS_DIR
+  - the keyring passwords of the hosts marked for the keyring
+  - with -s, the scripts directory too
+
+  -o FILE                Output (default ~/script-selector-backup-<date>.gpg;
+                         never overwritten).
+  -s                     Include the scripts directory.
+  --passphrase-file F    Read the passphrase from F (for automation);
+                         otherwise gpg asks for it.
+
+Nothing is written unencrypted to disk: the files are staged in a private
+folder in memory (\$XDG_RUNTIME_DIR) that is removed afterwards.
+Keep the passphrase somewhere safe: without it the backup cannot be opened.
+EOF
+}
+
+restore_usage() {
+    cat <<EOF
+Usage: $PROG restore [--passphrase-file FILE] BACKUP
+
+Restore a backup made with '$PROG backup'. Shows what it will do and asks
+first. Existing files are never overwritten: if one differs, the restored
+version is saved next to it as <file>.restored-<date>. Keys get mode 600 and
+passwords go back into the keyring.
+EOF
+}
+
+# Private staging folder, in memory when possible; removed on exit.
+make_private_tmp() {
+    local base=${XDG_RUNTIME_DIR:-}
+    [[ -n $base && -d $base && -w $base ]] || base=${TMPDIR:-/tmp}
+    stage=$(umask 077; mktemp -d "$base/script-selector.XXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+}
+
+gpg_passphrase_args() {   # gpg_passphrase_args FILE -> sets gpg_pass
+    gpg_pass=()
+    [[ -n $1 ]] || return 0
+    [[ -r $1 ]] || die "passphrase file not readable: $1"
+    gpg_pass=(--batch --pinentry-mode loopback --passphrase-file "$1")
+}
+
+cmd_backup() {
+    local out="" with_scripts=0 pass_file="" f rel k n_pw=0 pw host
+    while (( $# )); do
+        case $1 in
+            -o) out=$(expand_tilde "${2:?-o needs a file}"); shift ;;
+            -s) with_scripts=1 ;;
+            --passphrase-file) pass_file=${2:?--passphrase-file needs a file}; shift ;;
+            -h) backup_usage; exit 0 ;;
+            *) die "backup: unknown argument $1 (see '$PROG backup -h')" ;;
+        esac
+        shift
+    done
+    command -v gpg >/dev/null || die "gpg not found (sudo apt install gnupg)"
+    out=${out:-$HOME/script-selector-backup-$(date +%Y%m%d).gpg}
+    [[ -e $out ]] && die "backup: $out already exists; choose another name with -o"
+    gpg_passphrase_args "$pass_file"
+
+    [[ $ssh_config == none ]] || collect_ssh_hosts "$ssh_config"
+
+    # Gather files, all inside $HOME so they can be restored under another user.
+    local -a files=()
+    local -A bk_seen=()
+    add_file() {
+        local path
+        path=$(realpath -m -- "$1")
+        [[ -f $path && -z ${bk_seen[$path]:-} ]] || return 0
+        if [[ $path != "$HOME"/* ]]; then
+            warn "skipped (outside your home): $path"
+            return 0
+        fi
+        bk_seen[$path]=1
+        files+=("$path")
+    }
+    local cfg=${SCRIPT_SELECTOR_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/script-selector/config}
+    add_file "$cfg"
+    for f in "${!ssh_seen_files[@]}"; do add_file "$f"; done
+    for k in "${!ssh_key_use[@]}"; do add_file "$k"; add_file "$k.pub"; done
+    if [[ -d $keys_dir ]]; then
+        while IFS= read -r -d '' f; do add_file "$f"; done < <(find "$keys_dir" -maxdepth 1 -type f -print0)
+    fi
+    if (( with_scripts )) && [[ -d $scripts_dir ]]; then
+        while IFS= read -r -d '' f; do add_file "$f"; done < <(find -L "$scripts_dir" -type f -print0)
+    fi
+
+    make_private_tmp
+    mkdir -p "$stage/home"
+    for f in "${files[@]}"; do
+        rel=${f#"$HOME"/}
+        mkdir -p -- "$stage/home/$(dirname -- "$rel")"
+        cp -p -- "$f" "$stage/home/$rel"
+    done
+
+    # Keyring passwords: one "host<TAB>base64(password)" line each.
+    : > "$stage/passwords.b64"
+    local -a missing_pw=()
+    if (( ${#ssh_keyring[@]} > 0 )); then
+        if keyring_available; then
+            for host in "${!ssh_keyring[@]}"; do
+                if pw=$(keyring_lookup "$host") && [[ -n $pw ]]; then
+                    printf '%s\t%s\n' "$host" "$(printf '%s' "$pw" | base64 -w0)" >> "$stage/passwords.b64"
+                    n_pw=$((n_pw + 1))
+                else
+                    missing_pw+=("$host")
+                fi
+            done
+        else
+            warn "secret-tool not found: keyring passwords are NOT included"
+        fi
+    fi
+    printf 'script-selector backup\nversion=%s\ndate=%s\nfiles=%d\npasswords=%d\n' \
+        "$VERSION" "$(date -Is)" "${#files[@]}" "$n_pw" > "$stage/MANIFEST"
+
+    printf 'Backup contents:\n' >&2
+    for f in "${files[@]}"; do printf '  %s\n' "$(tilde_path "$f")" >&2; done
+    printf '  %d keyring password(s)\n' "$n_pw" >&2
+    for host in "${missing_pw[@]}"; do printf '  (no password stored for %s)\n' "$host" >&2; done
+    (( ${#files[@]} + n_pw > 0 )) || die "backup: nothing to back up"
+    if [[ -z $pass_file ]]; then
+        confirm "Create the encrypted backup $(tilde_path "$out")?" y || die "cancelled"
+        printf 'gpg will ask for a passphrase. Use a long one and keep it safe.\n' >&2
+    fi
+
+    ( umask 077
+      tar -C "$stage" -czf - home passwords.b64 MANIFEST |
+          gpg --quiet --no-symkey-cache "${gpg_pass[@]}" --symmetric \
+              --cipher-algo AES256 --s2k-digest-algo SHA512 --s2k-count 65011712 \
+              --output "$out" ) || { rm -f -- "$out"; die "backup failed"; }
+    printf 'Encrypted backup written: %s (mode 600)\n' "$(tilde_path "$out")" >&2
+    printf 'Restore it on another computer with: %s restore %s\n' "$PROG" "${out##*/}" >&2
+}
+
+cmd_restore() {
+    local pass_file="" src="" line mode name rel dest stamp host b64 cur pw
+    while (( $# )); do
+        case $1 in
+            --passphrase-file) pass_file=${2:?--passphrase-file needs a file}; shift ;;
+            -h) restore_usage; exit 0 ;;
+            -*) die "restore: unknown option $1" ;;
+            *) [[ -z $src ]] || die "restore: give one backup file"; src=$1 ;;
+        esac
+        shift
+    done
+    [[ -n $src ]] || die "restore: give the backup file (see '$PROG restore -h')"
+    [[ -f $src ]] || die "restore: file not found: $src"
+    command -v gpg >/dev/null || die "gpg not found (sudo apt install gnupg)"
+    gpg_passphrase_args "$pass_file"
+
+    make_private_tmp
+    gpg --quiet --no-symkey-cache "${gpg_pass[@]}" --decrypt --output "$stage/backup.tgz" "$src" ||
+        die "could not decrypt $src (wrong passphrase?)"
+
+    # Accept only plain files and folders under home/, plus our two metadata files.
+    while IFS= read -r line; do
+        mode=${line:0:1}
+        name=${line##* }
+        [[ $mode == - || $mode == d ]] || die "restore: unexpected entry type in backup: $name"
+        [[ $name == home || $name == home/* || $name == passwords.b64 || $name == MANIFEST ]] ||
+            die "restore: unexpected path in backup: $name"
+        [[ /$name/ != */../* ]] || die "restore: unsafe path in backup: $name"
+    done < <(tar -tvzf "$stage/backup.tgz")
+    grep -qx 'script-selector backup' <(tar -xzOf "$stage/backup.tgz" MANIFEST 2>/dev/null) ||
+        die "restore: $src is not a Script Selector backup"
+    mkdir "$stage/x"
+    tar -C "$stage/x" -xzpf "$stage/backup.tgz" --no-same-owner
+
+    # Plan.
+    local -a new=() same=() differ=()
+    if [[ -d $stage/x/home ]]; then
+        while IFS= read -r -d '' f; do
+            rel=${f#"$stage/x/home/"}
+            dest=$HOME/$rel
+            if [[ ! -e $dest ]]; then new+=("$rel")
+            elif cmp -s -- "$f" "$dest"; then same+=("$rel")
+            else differ+=("$rel"); fi
+        done < <(find "$stage/x/home" -type f -print0 | LC_ALL=C sort -z)
+    fi
+    local -a pw_hosts=()
+    while IFS=$'\t' read -r host b64; do
+        [[ -n $host ]] && pw_hosts+=("$host")
+    done < "$stage/x/passwords.b64"
+
+    printf 'Restore plan (%s):\n' "$(sed -n 's/^date=//p' "$stage/x/MANIFEST")" >&2
+    for rel in "${new[@]}"; do printf '  new        ~/%s\n' "$rel" >&2; done
+    for rel in "${same[@]}"; do printf '  unchanged  ~/%s\n' "$rel" >&2; done
+    for rel in "${differ[@]}"; do printf '  differs    ~/%s  -> kept; restored copy saved as .restored-<date>\n' "$rel" >&2; done
+    printf '  %d keyring password(s)\n' "${#pw_hosts[@]}" >&2
+    if (( ${#pw_hosts[@]} > 0 )) && ! keyring_available; then
+        warn "secret-tool not found: passwords will NOT be restored (sudo apt install libsecret-tools, then run restore again)"
+    fi
+    if [[ -z $pass_file ]]; then
+        confirm "Apply?" y || die "cancelled; nothing was changed"
+    fi
+
+    # Apply: never overwrite.
+    stamp=$(date +%Y%m%d-%H%M%S)
+    for rel in "${new[@]}" "${differ[@]}"; do
+        dest=$HOME/$rel
+        [[ -e $dest ]] && dest=$dest.restored-$stamp
+        ( umask 077; mkdir -p -- "$(dirname -- "$dest")" )
+        cp -p -- "$stage/x/home/$rel" "$dest"
+        if [[ $rel == .ssh/* ]]; then
+            if [[ $rel == *.pub ]]; then chmod 644 -- "$dest"; else chmod 600 -- "$dest"; fi
+        fi
+    done
+    [[ -d $HOME/.ssh ]] && chmod 700 -- "$HOME/.ssh"
+    if [[ -n $keys_dir && -d $keys_dir ]]; then chmod 700 -- "$keys_dir"; fi
+
+    local n_pw=0
+    if (( ${#pw_hosts[@]} > 0 )) && keyring_available; then
+        while IFS=$'\t' read -r host b64; do
+            [[ -n $host ]] || continue
+            pw=$(printf '%s' "$b64" | base64 -d)
+            cur=$(keyring_lookup "$host" || true)
+            if [[ -z $cur ]]; then
+                keyring_store "$host" "$pw"; n_pw=$((n_pw + 1))
+            elif [[ $cur != "$pw" ]]; then
+                warn "keyring already has a different password for '$host'; kept the current one"
+            fi
+        done < "$stage/x/passwords.b64"
+    fi
+    printf 'Restored %d file(s), %d password(s).' "$(( ${#new[@]} + ${#differ[@]} ))" "$n_pw" >&2
+    (( ${#differ[@]} == 0 )) || printf ' Review the .restored-%s files.' "$stamp" >&2
+    printf '\n' >&2
+}
+
 main() {
     local opt_dir="" list_only=0 no_fzf=0 opt filter="" cmd=""
     case ${1:-} in
-        import|new|pass) cmd=$1; shift ;;
+        import|new|pass|backup|restore) cmd=$1; shift ;;
     esac
     while [[ -z $cmd ]] && getopts ":d:lnhV" opt; do
         case $opt in
@@ -918,5 +1158,5 @@ main() {
     run_entry "$picked"
 }
 
-scripts_dir="" ssh_config="" hosts_file="" keys_dir="" view=() picked=""
+scripts_dir="" ssh_config="" hosts_file="" keys_dir="" view=() picked="" stage="" gpg_pass=()
 main "$@"

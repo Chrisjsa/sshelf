@@ -10,6 +10,7 @@ Pick an entry and it runs the script or opens the SSH session.
 - Adds new SSH accesses step by step with `menu.sh new`: existing key, new `.pem`, or a password kept in the desktop keyring.
 - Recovers a stored password with `menu.sh pass` (copied to the clipboard, cleared after 30 s).
 - Converts one-line access scripts into `~/.ssh/config` entries with `menu.sh import`.
+- Moves all your accesses to a new computer in one encrypted file with `menu.sh backup` / `restore`.
 - Uses [fzf](https://github.com/junegunn/fzf) when it is installed, a numbered menu otherwise.
 - Reads its settings from a flag, an environment variable or a config file. You never edit the script.
 - Passes `shellcheck` and has a [bats](https://github.com/bats-core/bats-core) test suite.
@@ -191,6 +192,37 @@ Host app-01 app-02
 - `-k ~/.ssh/keys` points `IdentityFile` at a new keys folder, once you have moved the keys there.
 - Scripts that do more than connect (tunnels, remote commands, variables) are skipped and listed, never guessed.
 - An existing output file is never overwritten.
+
+## Move to a new computer: `menu.sh backup` / `restore`
+
+```bash
+# old computer
+menu.sh backup                      # ~/script-selector-backup-<date>.gpg, gpg asks for a passphrase
+
+# new computer
+git clone https://github.com/Chrisjsa/Script_Selector.git && cd Script_Selector && ./install.sh
+menu.sh restore ~/script-selector-backup-<date>.gpg
+```
+
+The backup is **one file encrypted with gpg** (AES-256, strengthened passphrase hashing). It holds:
+
+- the config file, `~/.ssh/config` and the files it includes;
+- the key files those entries use, plus everything in `KEYS_DIR`;
+- the keyring passwords of the hosts marked for the keyring;
+- with `-s`, the scripts directory.
+
+Safety:
+
+- Nothing is written to disk unencrypted. Files are staged in a private folder in memory
+  (`$XDG_RUNTIME_DIR`), which is deleted afterwards.
+- `restore` shows a plan and asks first. It **never overwrites**: a file that differs is saved next to
+  the existing one as `<file>.restored-<date>`, and an existing keyring password is kept.
+- `restore` only accepts plain files under the home folder. Archives with `..` paths or links are rejected.
+- Restored keys get mode `600`, and `~/.ssh` gets `700`.
+- Paths are stored relative to your home folder, so a different user name on the new computer works.
+
+Keep the backup file and its passphrase in different places (for example, the file on a USB stick
+and the passphrase in your password manager). Never commit the backup to git.
 
 ## Development
 
