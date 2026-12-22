@@ -17,11 +17,12 @@
 set -euo pipefail
 
 readonly PROG=${0##*/}
-readonly VERSION="3.5.0"
+readonly VERSION="3.6.0"
 
 usage() {
     cat <<EOF
 Usage: $PROG [options] [FILTER] [-- ARGS...]
+       $PROG -m [NAME|FILTER...]                    open several accesses in tmux
        $PROG new                                    add an SSH access step by step
        $PROG pass [-p|-e|-r] HOST                   keyring password of a host
        $PROG import [-o FILE] [-k KEYS_DIR] [DIR]   scripts -> ssh config entries
@@ -54,6 +55,10 @@ with one type only, or with a FILTER, it goes straight to the entries.
 Options:
   -d DIR          Scripts directory (overrides env and config file).
   -t TYPE         Open the menu (or -l) at TYPE.
+  -m              Open several accesses at once in tmux: pick them in the menu
+                  ("1 3", "2-4") or name them. Up to 4 share the window as
+                  panes, more open as tabs (MULTI_LAYOUT=auto|panes|tabs).
+                  In tmux, Ctrl-b S types into every pane at once.
   -a              Also show hosts hidden with HIDE_HOSTS.
   -l              List entries and exit.
   -n              Never use fzf; show the numbered menu.
@@ -68,6 +73,7 @@ Config file: \${SSHELF_CONFIG:-\${XDG_CONFIG_HOME:-~/.config}/sshelf/config}
   SSH_CONFIG=~/.ssh/config    # "none" disables SSH hosts
   USE_FZF=auto                # auto | never
   MENU=grouped                # grouped (type first) | flat (one list)
+  MULTI_LAYOUT=auto           # -m: auto (panes up to 4) | panes | tabs
   HOSTS_FILE=~/.ssh/config.d/sshelf.conf   # where "new" writes
   KEYS_DIR=~/.ssh/keys        # where "new" keeps key files
   HIDE_HOSTS=github.com* gitlab.com*   # hosts kept out of the menu (globs)
@@ -112,7 +118,7 @@ config_path() {
 }
 
 # Read KEY=value pairs without sourcing the file (it is data, not code).
-cfg_scripts_dir="" cfg_ssh_config="" cfg_use_fzf="" cfg_hosts_file="" cfg_keys_dir="" cfg_hide_hosts="" cfg_menu=""
+cfg_scripts_dir="" cfg_ssh_config="" cfg_use_fzf="" cfg_hosts_file="" cfg_keys_dir="" cfg_hide_hosts="" cfg_menu="" cfg_multi_layout=""
 read_config() {
     local file=$1 line key value
     [[ -r $file ]] || return 0
@@ -135,6 +141,7 @@ read_config() {
             KEYS_DIR)    cfg_keys_dir=$value ;;
             HIDE_HOSTS)  cfg_hide_hosts=$value ;;
             MENU)        cfg_menu=$value ;;
+            MULTI_LAYOUT) cfg_multi_layout=$value ;;
             *)           warn "$file: unknown key '$key'" ;;
         esac
     done < "$file"
@@ -409,13 +416,41 @@ entry_lines() {
     done
 }
 
-# pick_fzf TITLE LINE... -> picked = 0-based position; returns 1 on Esc
+# pick_fzf TITLE LINE... -> picked = 0-based position (picked_list too when
+# multi_pick is set: Tab marks several); returns 1 on Esc
 pick_fzf() {
-    local title=$1 choice; shift
+    local title=$1 choice line; shift
+    local -a extra=()
+    (( multi_pick )) && extra=(--multi --header='Tab marks several, Enter opens them')
     choice=$(for i in $(seq 1 $#); do printf '%s\t%s\n' "$((i - 1))" "${!i}"; done |
              fzf --delimiter=$'\t' --with-nth=2 --height=50% --reverse \
-                 --border=rounded --border-label=" $title " --prompt='> ') || return 1
-    picked=${choice%%$'\t'*}
+                 --border=rounded --border-label=" $title " --prompt='> ' "${extra[@]}") || return 1
+    picked_list=()
+    while IFS= read -r line; do picked_list+=("${line%%$'\t'*}"); done <<< "$choice"
+    picked=${picked_list[0]}
+}
+
+# parse_selection TEXT N: "1 3", "2-4", "1,5" -> picked_list (0-based); fails on bad input
+parse_selection() {
+    local text=${1//,/ } n=$2 word a b k
+    local -A seen=()
+    picked_list=()
+    for word in $text; do
+        if [[ $word =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            a=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]}))
+        elif [[ $word =~ ^[0-9]+$ ]]; then
+            a=$((10#$word)) b=$a
+        else
+            return 1
+        fi
+        (( a >= 1 && b <= n && a <= b )) || return 1
+        for (( k = a; k <= b; k++ )); do
+            [[ -n ${seen[$k]:-} ]] && continue
+            seen[$k]=1
+            picked_list+=("$((k - 1))")
+        done
+    done
+    (( ${#picked_list[@]} > 0 ))
 }
 
 # pick_numbered BACK TITLE LINE... -> picked = 0-based position; returns 1 on "b"
@@ -423,6 +458,7 @@ pick_numbered() {
     local back=$1 title=$2 n width i reply hint="q quit"; shift 2
     n=$#; width=${#n}
     (( back )) && hint="b back, q quit"
+    (( multi_pick )) && hint="one or more, e.g. \"1 3\" or \"2-4\"; $hint"
     printf '\n  %s\n\n' "$title" >&2
     for (( i = 1; i <= n; i++ )); do
         printf '   %*d)  %s\n' "$width" "$i" "${!i}" >&2
@@ -435,6 +471,16 @@ pick_numbered() {
         case $reply in
             q|Q) exit 0 ;;
             b|B) (( back )) && return 1 ;;
+        esac
+        if (( multi_pick )); then
+            if parse_selection "$reply" "$n"; then
+                picked=${picked_list[0]}
+                return 0
+            fi
+            warn "invalid choice: '$reply'"
+            continue
+        fi
+        case $reply in
             ''|*[!0-9]*) ;;
             *) if (( 10#$reply >= 1 && 10#$reply <= n )); then
                    picked=$((10#$reply - 1))
@@ -1885,11 +1931,15 @@ cmd_complete() {
     local what=${1:-} i
     {
         case $what in
-            entries|types)
+            entries|types|accesses)
                 [[ -d $scripts_dir ]] && collect_scripts "$scripts_dir"
                 [[ $ssh_config == none ]] || collect_ssh_hosts "$ssh_config"
                 if [[ $what == types ]]; then
                     printf '%s\n' "${types[@]}"
+                elif [[ $what == accesses ]]; then
+                    for i in "${!labels[@]}"; do
+                        [[ ${types[i]} == "$ACCESS_TYPE" ]] && printf '%s\n' "${labels[i]##*/}"
+                    done
                 else
                     for i in "${!labels[@]}"; do
                         printf '%s\n%s\n' "${labels[i]}" "${labels[i]##*/}"
@@ -1908,16 +1958,154 @@ cmd_complete() {
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# -m: open several accesses at once in tmux (panes or tabs).
+# ---------------------------------------------------------------------------
+
+readonly TMUX_SESSION=sshelf
+
+# All tmux calls go through here; SSHELF_TMUX picks another binary (tests).
+tmux() { command "${SSHELF_TMUX:-tmux}" "$@"; }
+
+# Shell command for one tmux pane: runs "sshelf LABEL" (so keyring passwords
+# work as usual and never appear in tmux), then keeps the pane open until
+# Enter, so a failed connection can still be read.
+pane_command() {   # pane_command INDEX
+    local i=$1 self var
+    local -a cmd=(env)
+    self=$(realpath -- "${BASH_SOURCE[0]}")
+    for var in HOME XDG_CONFIG_HOME SSHELF_CONFIG SSH_AUTH_SOCK; do
+        [[ -n ${!var:-} ]] && cmd+=("$var=${!var}")
+    done
+    cmd+=("$self" -a)
+    [[ -d $scripts_dir ]] && cmd+=(-d "$scripts_dir")
+    cmd+=(-- "${labels[i]}")
+    # shellcheck disable=SC2016  # expanded by the pane's bash, not here
+    local wrapper='"$@"; rc=$?; printf "\n[%s closed (exit %d). Press Enter to close this pane.]" "$SSHELF_PANE" "$rc"; read -r _'
+    printf 'SSHELF_PANE=%q bash -c %q _' "$(short_label "$i")" "$wrapper"
+    printf ' %q' "${cmd[@]}"
+}
+
+# Window options for our windows: a title on each pane with the host name,
+# and a red SYNC ON while typing goes to every pane.
+tmux_style_window() {   # tmux_style_window WINDOW_ID
+    tmux set-window-option -q -t "$1" pane-border-status top
+    tmux set-window-option -q -t "$1" pane-border-format \
+        ' #{@sshelf} #{?pane_synchronized,#[fg=white bg=red bold] SYNC ON: typing goes to every pane #[default],}'
+}
+
+open_in_tmux() {   # open_in_tmux INDEX...
+    local n=$# layout=${cfg_multi_layout:-auto} inside=0 fresh=0 i ids win pane sess="" first_win=""
+    [[ -n ${TMUX:-} ]] && inside=1
+    if [[ $layout == auto ]]; then
+        if (( n <= 4 )); then layout="panes"; else layout="tabs"; fi
+    fi
+    (( inside )) || tmux has-session -t "=$TMUX_SESSION" 2>/dev/null || fresh=1
+
+    for i in "$@"; do
+        local name cmd
+        name=$(short_label "$i")
+        cmd=$(pane_command "$i")
+        if [[ -z $first_win ]]; then
+            if (( fresh )); then
+                ids=$(tmux new-session -d -s "$TMUX_SESSION" -n "$name" -P -F '#{session_id} #{window_id} #{pane_id}' "$cmd")
+            elif (( inside )); then
+                ids=$(tmux new-window -n "$name" -P -F '#{session_id} #{window_id} #{pane_id}' "$cmd")
+            else
+                ids=$(tmux new-window -t "=$TMUX_SESSION:" -n "$name" -P -F '#{session_id} #{window_id} #{pane_id}' "$cmd")
+            fi
+            read -r sess win pane <<< "$ids"
+            first_win=$win
+            tmux_style_window "$win"
+        elif [[ $layout == panes ]]; then
+            pane=$(tmux split-window -t "$win" -P -F '#{pane_id}' "$cmd")
+            tmux select-layout -t "$win" tiled >/dev/null
+        else
+            read -r win pane <<< "$(tmux new-window -d -t "$sess:" -n "$name" -P -F '#{window_id} #{pane_id}' "$cmd")"
+            tmux_style_window "$win"
+        fi
+        tmux set-option -p -q -t "$pane" @sshelf "$name"
+    done
+    if [[ $layout == panes ]] && (( n > 1 )); then
+        tmux select-layout -t "$first_win" tiled >/dev/null
+        tmux rename-window -t "$first_win" "$(plural "$n" access accesses)"
+    fi
+
+    # prefix + S toggles typing into every pane of the window, unless S is taken.
+    if [[ -z $(tmux list-keys -T prefix S 2>/dev/null) ]]; then
+        tmux bind-key -T prefix S set-window-option synchronize-panes
+        sync_hint="Ctrl-b S types into every pane (Ctrl-b S again to stop)"
+    else
+        sync_hint="Ctrl-b : setw synchronize-panes  types into every pane (Ctrl-b S is taken)"
+    fi
+    printf 'Opened %s in tmux (%s). %s; Ctrl-b + arrows moves, Ctrl-b z zooms, Ctrl-b d detaches.\n' \
+        "$(plural "$n" access accesses)" "$layout" "$sync_hint" >&2
+
+    tmux select-window -t "$first_win"
+    (( inside )) && exit 0
+    exec tmux attach-session -t "=$TMUX_SESSION"
+}
+
+# -m [NAME|FILTER...]: names open directly; filters may match several (asked
+# first); no arguments shows the menu with multiple choice.
+run_multi() {
+    local i arg any_filter=0
+    local -a cand=() sel=() found=()
+    command -v "${SSHELF_TMUX:-tmux}" >/dev/null ||
+        die "-m opens the accesses in tmux, which is not installed (sudo apt install tmux; macOS: brew install tmux)"
+    for i in "${!labels[@]}"; do [[ ${types[i]} == "$ACCESS_TYPE" ]] && cand+=("$i"); done
+    (( ${#cand[@]} )) || die "-m opens accesses, and there are none"
+
+    if (( $# )); then
+        local -A seen=()
+        for arg in "$@"; do
+            found=()
+            for i in "${cand[@]}"; do
+                [[ ${labels[i]} == "$arg" || ${labels[i]##*/} == "$arg" ]] && found+=("$i")
+            done
+            if (( ! ${#found[@]} )); then
+                any_filter=1
+                for i in "${cand[@]}"; do
+                    [[ ${labels[i],,} == *"${arg,,}"* ]] && found+=("$i")
+                done
+            fi
+            (( ${#found[@]} )) || die "no access matches '$arg' (-m opens accesses only)"
+            for i in "${found[@]}"; do
+                [[ -n ${seen[$i]:-} ]] && continue
+                seen[$i]=1; sel+=("$i")
+            done
+        done
+        if (( any_filter && ${#sel[@]} > 1 )); then
+            local open_names=""
+            for i in "${sel[@]}"; do open_names+=" $(short_label "$i")"; done
+            confirm "Open ${#sel[@]} accesses:$open_names?" y || exit 0
+        fi
+    else
+        if [[ -z ${TMUX:-} ]] && tmux has-session -t "=$TMUX_SESSION" 2>/dev/null &&
+            confirm "A sshelf tmux session is open. Go back to it?" y; then
+            exec tmux attach-session -t "=$TMUX_SESSION"
+        fi
+        view=("${cand[@]}")
+        multi_pick=1
+        local -a lines
+        mapfile -t lines < <(entry_lines)
+        pick 0 "$(type_title "$ACCESS_TYPE" "${#view[@]}")  ·  open several" "${lines[@]}"
+        for i in "${picked_list[@]}"; do sel+=("${view[i]}"); done
+    fi
+    open_in_tmux "${sel[@]}"
+}
+
 main() {
-    local opt_dir="" list_only=0 no_fzf=0 opt filter="" cmd="" only_type=""
+    local opt_dir="" list_only=0 no_fzf=0 opt filter="" cmd="" only_type="" multi=0
     case ${1:-} in
         import|new|pass|backup|restore|share) cmd=$1; shift ;;
         etc-hosts) cmd=etc_hosts; shift ;;
         doctor) cmd=doctor; shift ;;
         __complete) cmd=complete; shift ;;
     esac
-    while [[ -z $cmd ]] && getopts ":d:t:alnhV" opt; do
+    while [[ -z $cmd ]] && getopts ":d:t:almnhV" opt; do
         case $opt in
+            m) multi=1 ;;
             a) show_hidden=1 ;;
             t) only_type=${OPTARG,,} ;;
             d) opt_dir=$OPTARG ;;
@@ -1951,6 +2139,12 @@ main() {
         "cmd_$cmd" "$@" || rc=$?
         exit "$rc"
     fi
+    local -a multi_args=()
+    if (( multi )); then
+        (( list_only )) && die "-m and -l do not go together"
+        multi_args=("$@")
+        set --
+    fi
     filter=${1:-}
     (( $# )) && shift
     if [[ ${1:-} == -- ]]; then
@@ -1968,6 +2162,18 @@ main() {
     [[ $ssh_config == none ]] || collect_ssh_hosts "$ssh_config"
 
     (( ${#labels[@]} > 0 )) || die "nothing to show: no scripts in '$scripts_dir' and no SSH hosts"
+    case ${cfg_multi_layout:-auto} in
+        auto|panes|tabs) ;;
+        *) warn "config: MULTI_LAYOUT must be auto, panes or tabs, not '$cfg_multi_layout'"; cfg_multi_layout=auto ;;
+    esac
+
+    if (( multi )); then
+        if (( ! no_fzf )) && [[ ${SSHELF_NO_FZF:-${SCRIPT_SELECTOR_NO_FZF:-}} != 1 && ${cfg_use_fzf:-auto} != never ]] \
+            && command -v fzf >/dev/null && [[ -t 0 && -t 1 ]]; then
+            use_fzf=1
+        fi
+        run_multi "${multi_args[@]}"
+    fi
 
     case ${cfg_menu:-grouped} in
         grouped|flat) ;;
@@ -2016,5 +2222,5 @@ main() {
 }
 
 scripts_dir="" ssh_config="" hosts_file="" keys_dir="" view=() picked="" stage="" gpg_pass=()
-use_fzf=0 hdr_type="" hdr_summary="" hdr_args="" type_names=() type_counts=() task_args=()
+use_fzf=0 multi_pick=0 picked_list=() sync_hint="" hdr_type="" hdr_summary="" hdr_args="" type_names=() type_counts=() task_args=()
 main "$@"

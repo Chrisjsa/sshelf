@@ -28,7 +28,7 @@ _sshelf_files() {   # _sshelf_files CUR [-d]
 
 _sshelf() {
     local prog=${COMP_WORDS[0]} cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
-    local sub="" i nonopt=0
+    local sub="" i nonopt=0 multi=0
     COMPREPLY=()
     prog=${prog/#\~/$HOME}
 
@@ -48,17 +48,20 @@ _sshelf() {
                 -t) _sshelf_reply "$cur" "$(_sshelf_words "$prog" types)"; return ;;
             esac
             if [[ $cur == -* ]]; then
-                _sshelf_reply "$cur" -d -t -a -l -n -h -V --
+                _sshelf_reply "$cur" -d -t -a -l -m -n -h -V --
                 return
             fi
             for (( i = 1; i < COMP_CWORD; i++ )); do
                 case ${COMP_WORDS[i]} in
                     -d|-t) (( i++ )) ;;
+                    -m) multi=1 ;;
                     -*) ;;
                     *) nonopt=1 ;;
                 esac
             done
-            if (( nonopt )); then
+            if (( multi )); then
+                _sshelf_reply "$cur" "$(_sshelf_words "$prog" accesses)"   # -m takes several names
+            elif (( nonopt )); then
                 _sshelf_reply "$cur" --          # a name was given: only "--" ARGS can follow
             elif (( COMP_CWORD == 1 )); then
                 _sshelf_reply "$cur" "$subcommands $(_sshelf_words "$prog" entries)"

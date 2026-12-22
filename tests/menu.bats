@@ -9,6 +9,9 @@ setup() {
     export XDG_CONFIG_HOME="$HOME/.config"
     unset SSHELF_DIR SSHELF_CONFIG SSHELF_NO_FZF
     export SSHELF_ETC_HOSTS="$HOME/etc-hosts"   # never the real /etc/hosts
+    export TMUX_TMPDIR="$BATS_TEST_TMPDIR/tmux"  # a real tmux never reaches your server
+    mkdir -p "$TMUX_TMPDIR"
+    unset TMUX SSHELF_TMUX
     mkdir -p "$HOME/scripts/prod" "$HOME/scripts/qa" "$HOME/scripts/.hidden" \
              "$HOME/.ssh" "$HOME/bin"
 
@@ -1017,4 +1020,126 @@ remove
     run "$MENU" __complete nonsense
     [ "$status" -eq 0 ]
     [ -z "$output" ]
+}
+
+# --- -m: several accesses in tmux ---------------------------------------------
+
+# A fake tmux: logs every call (one line, %q-quoted) and hands out ids.
+fake_tmux() {
+    cat > "$HOME/bin/tmux" <<'T'
+#!/usr/bin/env bash
+log=$HOME/tmux.log
+printf '%q ' "$@" >> "$log"; printf '\n' >> "$log"
+n=$(( $(cat "$HOME/tmux.n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$HOME/tmux.n"
+case $1 in
+    has-session) [[ -e $HOME/tmux.session ]]; exit $? ;;
+    list-keys)   [[ -e $HOME/tmux.keyS ]] && echo "bind-key -T prefix S something"; exit 0 ;;
+    new-session|new-window)
+        printf '%s' "${@: -1}" > "$HOME/tmux.cmd"      # the pane's command, unquoted
+        if [[ $1 == new-window && $2 == -d ]]; then echo "@$n %$n"; else echo "\$1 @$n %$n"; fi ;;
+    split-window) echo "%$n" ;;
+esac
+exit 0
+T
+    chmod +x "$HOME/bin/tmux"
+}
+
+@test "-m without tmux says how to install it" {
+    SSHELF_TMUX=no-such-tmux run "$MENU" -m lab-01
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"apt install tmux"* && "$output" == *"brew install tmux"* ]]
+}
+
+@test "-m NAME NAME opens a new tmux session with one pane each, tiled, and attaches" {
+    fake_tmux
+    run "$MENU" -m lab-01 bastion
+    [ "$status" -eq 0 ]
+    log=$(cat "$HOME/tmux.log")
+    [[ "$log" == *"new-session -d -s sshelf -n lab-01"* ]]
+    [ "$(grep -c '^split-window' "$HOME/tmux.log")" = "1" ]
+    [[ "$log" == *"select-layout"*"tiled"* ]]
+    [[ "$log" == *"rename-window -t @2 2\ accesses"* ]]
+    [[ "$log" == *"pane-border-format"*"SYNC\ ON"* ]]
+    [[ "$log" == *"@sshelf lab-01"* && "$log" == *"@sshelf bastion"* ]]
+    [[ "$log" == *"bind-key -T prefix S set-window-option synchronize-panes"* ]]
+    [[ "$log" == *"attach-session -t =sshelf"* ]]
+    [[ "$output" == *"Opened 2 accesses in tmux (panes)"* && "$output" == *"Ctrl-b S"* ]]
+}
+
+@test "each pane runs sshelf for its host and stays open after the connection ends" {
+    fake_tmux
+    "$MENU" -m lab-01 >/dev/null 2>&1
+    cmd=$(cat "$HOME/tmux.cmd")
+    [[ "$cmd" == *"bash -c"* ]]
+    run bash -c "printf '\n' | { $cmd ; }"
+    [[ "$output" == *"ssh -- lab-01"* ]]
+    [[ "$output" == *"[lab-01 closed (exit 0). Press Enter to close this pane.]"* ]]
+}
+
+@test "-m with a filter that matches several asks first; scripts are not accesses" {
+    fake_tmux
+    run bash -c "printf 'n\n' | '$MENU' -m t"
+    [[ "$output" == *"Open 2 accesses: bastion jump.example.test?"* ]]
+    [ ! -e "$HOME/tmux.log" ] || ! grep -q new-session "$HOME/tmux.log"
+    run "$MENU" -m web
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no access matches 'web'"* ]]
+}
+
+@test "-m menu takes several numbers and ranges, and re-prompts on bad input" {
+    fake_tmux
+    run bash -c "printf '9\nx\n1 3\n' | '$MENU' -n -m"
+    [[ "$output" == *"open several"* ]]
+    [[ "$output" == *"one or more"* ]]
+    [[ "$output" == *"invalid choice: '9'"* && "$output" == *"invalid choice: 'x'"* ]]
+    grep -q 'new-session -d -s sshelf -n bastion' "$HOME/tmux.log"
+    grep -q '@sshelf lab-01' "$HOME/tmux.log"
+    ! grep -q '@sshelf jump.example.test' "$HOME/tmux.log"
+    : > "$HOME/tmux.log"
+    run bash -c "printf '1-3\n' | '$MENU' -n -m"
+    [ "$(grep -c '^split-window' "$HOME/tmux.log")" = "2" ]
+}
+
+@test "more than 4, or MULTI_LAYOUT=tabs, opens tabs instead of panes" {
+    fake_tmux
+    mkdir -p "$XDG_CONFIG_HOME/sshelf"
+    printf 'MULTI_LAYOUT=tabs\n' > "$XDG_CONFIG_HOME/sshelf/config"
+    run "$MENU" -m lab-01 bastion
+    ! grep -q '^split-window' "$HOME/tmux.log"
+    [ "$(grep -c '^new-window' "$HOME/tmux.log")" = "1" ]
+    [[ "$output" == *"(tabs)"* ]]
+    printf 'Host h1\nHost h2\nHost h3\nHost h4\nHost h5\n' >> "$HOME/.ssh/config"
+    : > "$XDG_CONFIG_HOME/sshelf/config"; : > "$HOME/tmux.log"
+    run "$MENU" -m h1 h2 h3 h4 h5
+    [ "$(grep -c '^new-window' "$HOME/tmux.log")" = "4" ]
+}
+
+@test "inside tmux, -m adds a window to the current session and does not attach" {
+    fake_tmux
+    TMUX=/tmp/fake,1,0 run "$MENU" -m lab-01 bastion
+    [ "$status" -eq 0 ]
+    ! grep -q '^new-session' "$HOME/tmux.log"
+    grep -q '^new-window -n lab-01' "$HOME/tmux.log"
+    ! grep -q '^attach-session' "$HOME/tmux.log"
+}
+
+@test "an open sshelf session is offered back; a taken Ctrl-b S is left alone" {
+    fake_tmux
+    touch "$HOME/tmux.session" "$HOME/tmux.keyS"
+    run bash -c "printf 'y\n' | '$MENU' -n -m"
+    [[ "$output" == *"Go back to it?"* ]]
+    grep -q '^attach-session -t =sshelf' "$HOME/tmux.log"
+    ! grep -q '^new-window' "$HOME/tmux.log"
+    : > "$HOME/tmux.log"
+    run "$MENU" -m lab-01
+    grep -q '^new-window -t =sshelf: -n lab-01' "$HOME/tmux.log"
+    ! grep -q '^bind-key' "$HOME/tmux.log"
+    [[ "$output" == *"setw synchronize-panes"* ]]
+}
+
+@test "Tab after -m keeps offering accesses (several names), never scripts" {
+    run complete_words -m lab-01 ""
+    [ "$output" = "bastion
+jump.example.test
+lab-01" ]
 }

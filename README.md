@@ -16,6 +16,7 @@ hosts in one menu. Pick an entry and it runs the script or opens the SSH session
 - Gives IPs friendly names in `/etc/hosts` with `sshelf etc-hosts`, for Postman, the browser and ssh alike.
 - Hands an access to someone else with `sshelf share`: an encrypted bundle for key logins, the command plus password for keyring logins.
 - Moves all your accesses to a new computer in one encrypted file with `sshelf backup` / `restore`.
+- Opens several accesses at once in tmux with `sshelf -m`: panes or tabs, and typing into all of them.
 - Completes with Tab: entry names, hosts, types, subcommands and options.
 - Uses [fzf](https://github.com/junegunn/fzf) when it is installed, a numbered menu otherwise.
 - Reads its settings from a flag, an environment variable or a config file. You never edit the script.
@@ -70,6 +71,7 @@ SCRIPTS_DIR=~/scripts       # folder with your *.sh scripts
 SSH_CONFIG=~/.ssh/config    # "none" hides SSH hosts
 USE_FZF=auto                # auto | never
 MENU=grouped                # grouped (type first) | flat (one list)
+MULTI_LAYOUT=auto           # -m: auto (panes up to 4, then tabs) | panes | tabs
 HOSTS_FILE=~/.ssh/config.d/sshelf.conf   # where "new" writes
 KEYS_DIR=~/.ssh/keys        # where "new" keeps key files
 HIDE_HOSTS=github.com* gitlab.com*   # hosts kept out of the menu (globs); -a shows them
@@ -81,6 +83,7 @@ Host patterns such as `Host *` or `Host db-??` are skipped. `Include` directives
 
 ```text
 sshelf [-d DIR] [-t TYPE] [-l] [-n] [-a] [FILTER] [-- ARGS...]
+sshelf -m [NAME | FILTER ...]
 sshelf new
 sshelf pass [-p | -e | -r] HOST
 sshelf import [-o FILE] [-k KEYS_DIR] [DIR]
@@ -88,6 +91,7 @@ sshelf import [-o FILE] [-k KEYS_DIR] [DIR]
   FILTER   an exact name runs it directly; anything else filters the menu
   -- ARGS  arguments for the script (not for SSH hosts)
   -t TYPE  open the menu (or -l) at one type
+  -m       open several accesses at once in tmux
   -l       list entries and exit
   -n       numbered menu even if fzf is installed
   -a       also show hosts hidden with HIDE_HOSTS
@@ -310,6 +314,40 @@ It changes nothing and never prints a secret, only file and host names. It check
 
 `--fix` offers to fix the permission problems it found, and nothing else. The exit status is 0 when
 all is good, 1 with warnings and 2 with problems, so it can run from a script or cron job.
+
+## Several at once: `sshelf -m`
+
+`-m` opens accesses in [tmux](https://github.com/tmux/tmux), a terminal multiplexer. tmux runs inside
+any terminal and draws its own panes and tabs with text, so no graphical app is needed, and the
+sessions survive closing the terminal.
+
+```console
+$ sshelf -m                         # pick several in the menu
+  Choose 1-5 (one or more, e.g. "1 3" or "2-4"; q quit): 3-5
+$ sshelf -m web-01 db-01            # by name
+$ sshelf -m qa                      # every access matching "qa" (asks first)
+```
+
+```text
+┌─ web-01 ──────────────────────┬─ web-02 ─────────────────────┐
+│ deploy@web-01:~$ uptime       │ deploy@web-02:~$ uptime      │
+├─ db-01 ───────────────────────┴──────────────────────────────┤
+│ admin@db-01:~$                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+- **Layout:** up to 4 accesses share one window as panes, and more open as tabs. `MULTI_LAYOUT`
+  changes that.
+- **Type into every pane:** `Ctrl-b S` turns it on and off. While it is on, every pane title shows a
+  red **SYNC ON**.
+- **Moving around:** `Ctrl-b` + arrows moves between panes, `Ctrl-b z` zooms one, and `Ctrl-b d`
+  leaves everything running. `sshelf -m` then offers to go back to it.
+- **Already inside tmux:** the accesses open as a new window of your current session.
+- **Each pane runs `sshelf HOST`,** so keyring passwords work as usual and never show up in tmux. When
+  a connection ends, its pane stays open until you press Enter, so you can read any error.
+- **Only accesses** can be opened this way, not scripts.
+
+Install tmux with `sudo apt install tmux`, or `brew install tmux` on macOS.
 
 ## Names for IPs: `sshelf etc-hosts`
 
