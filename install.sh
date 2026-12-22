@@ -309,7 +309,7 @@ ensure_bashrc_block() {
     comp_line="[[ -r \"$comp_file\" ]] && . \"$comp_file\" && complete -F _sshelf $name   # Tab completion"
     if [[ $RC_FILE == *zshrc ]]; then
         # zsh runs the bash completion through bashcompinit (needs compinit first).
-        comp_line="(( \$+functions[compdef] )) || { autoload -Uz compinit && compinit; }; autoload -U +X bashcompinit && bashcompinit
+        comp_line="(( \$+functions[compdef] )) || { autoload -Uz compinit && compinit -i; }; autoload -U +X bashcompinit && bashcompinit
 $comp_line"
     fi
     wanted=$(printf '%s\n%s' "$path_line" "$comp_line" | sed '/^$/d')
