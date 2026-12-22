@@ -1,8 +1,10 @@
-# Bash completion for sshelf.
+# Bash completion for sshelf; zsh loads it too, through bashcompinit.
 #
-# Loaded from ~/.bashrc by install.sh. To load it by hand:
+# Loaded from ~/.bashrc (or ~/.zshrc) by install.sh. To load it by hand:
 #   source /path/to/sshelf/completions/sshelf.bash
 #   complete -F _sshelf my-command-name    # only if you installed it under another name
+# In zsh, run this first:
+#   autoload -Uz compinit && compinit; autoload -U +X bashcompinit && bashcompinit
 #
 # Entry, host and type names come from the command itself ("__complete"),
 # so they follow your config file and ssh config.
@@ -11,22 +13,32 @@ _sshelf_words() {   # _sshelf_words PROG WHAT -> one word per line
     "$1" __complete "$2" 2>/dev/null
 }
 
+# COMPREPLY from the output of a compgen call, one word per line
+# (no mapfile: zsh has none).
+_sshelf_set() {
+    local word
+    COMPREPLY=()
+    while IFS= read -r word; do [[ -n $word ]] && COMPREPLY+=("$word"); done
+}
+
 _sshelf_reply() {   # _sshelf_reply CUR WORD... -> COMPREPLY
     local cur=$1
     shift
-    mapfile -t COMPREPLY < <(compgen -W "$*" -- "$cur")
+    _sshelf_set < <(compgen -W "$*" -- "$cur")
 }
 
 _sshelf_files() {   # _sshelf_files CUR [-d]
-    compopt -o filenames 2>/dev/null
+    type compopt >/dev/null 2>&1 && compopt -o filenames 2>/dev/null
     if [[ ${2:-} == -d ]]; then
-        mapfile -t COMPREPLY < <(compgen -d -- "$1")
+        _sshelf_set < <(compgen -d -- "$1")
     else
-        mapfile -t COMPREPLY < <(compgen -f -- "$1")
+        _sshelf_set < <(compgen -f -- "$1")
     fi
 }
 
 _sshelf() {
+    # zsh (bashcompinit) counts arrays from 1; this function counts from 0 like bash.
+    [[ -n ${ZSH_VERSION:-} ]] && setopt localoptions ksharrays
     local prog=${COMP_WORDS[0]} cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
     local sub="" i nonopt=0 multi=0
     COMPREPLY=()

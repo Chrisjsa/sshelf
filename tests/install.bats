@@ -2,7 +2,8 @@
 # Tests for install.sh, run against a throwaway HOME and a controlled PATH.
 
 INSTALL="$BATS_TEST_DIRNAME/../install.sh"
-MENU_REAL="$(realpath "$BATS_TEST_DIRNAME/../sshelf")"
+load helpers
+MENU_REAL="$(rpath "$BATS_TEST_DIRNAME/../sshelf")"
 
 setup() {
     export HOME="$BATS_TEST_TMPDIR/home"
@@ -14,7 +15,8 @@ setup() {
     # installer's keyring migration away from the real one.
     printf '#!/bin/sh\nexit 0\n' > "$HOME/bin/secret-tool"
     chmod +x "$HOME/bin/secret-tool"
-    export PATH="$HOME/bin:/usr/local/bin:/usr/bin:/bin"
+    export PATH="$HOME/bin:$BASH_DIR:/usr/local/bin:/usr/bin:/bin"
+    export SHELL=/bin/bash             # the block goes to ~/.bashrc unless a test says zsh
 }
 
 old_copy() {   # an outdated menu with a hardcoded folder, like the 2024 version
@@ -26,10 +28,10 @@ old_copy() {   # an outdated menu with a hardcoded folder, like the 2024 version
 @test "fresh install: link in ~/.local/bin, PATH line, config created" {
     run "$INSTALL" -y
     [ "$status" -eq 0 ]
-    [ "$(realpath "$HOME/.local/bin/sshelf")" = "$MENU_REAL" ]
+    [ "$(rpath "$HOME/.local/bin/sshelf")" = "$MENU_REAL" ]
     grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' "$HOME/.bashrc"
     grep -qx '# SCRIPTS_DIR=~/scripts' "$XDG_CONFIG_HOME/sshelf/config"
-    [ "$(stat -c %a "$XDG_CONFIG_HOME/sshelf")" = "700" ]
+    [ "$(mode "$XDG_CONFIG_HOME/sshelf")" = "700" ]
 }
 
 @test "running it twice changes nothing and does not duplicate the PATH line" {
@@ -46,7 +48,7 @@ old_copy() {   # an outdated menu with a hardcoded folder, like the 2024 version
     [ "$status" -eq 0 ]
     [[ "$output" == *"Found an old copy of the menu: ~/bin/ssh-menu.sh"* ]]
     [[ "$output" == *"Command name [ssh-menu.sh]"* ]]
-    [ "$(realpath "$HOME/bin/ssh-menu.sh")" = "$MENU_REAL" ]
+    [ "$(rpath "$HOME/bin/ssh-menu.sh")" = "$MENU_REAL" ]
     ls "$HOME"/bin/ssh-menu.sh.bak-* >/dev/null
     grep -qx 'SCRIPTS_DIR=~/access' "$XDG_CONFIG_HOME/sshelf/config"
     # ~/bin is already in PATH: the block only loads the Tab completion
@@ -58,7 +60,7 @@ old_copy() {   # an outdated menu with a hardcoded folder, like the 2024 version
     old_copy ssh-menu.sh
     run "$INSTALL" -y -n ssh-menu -d "$HOME/bin"
     [ "$status" -eq 0 ]
-    [ "$(realpath "$HOME/bin/ssh-menu")" = "$MENU_REAL" ]
+    [ "$(rpath "$HOME/bin/ssh-menu")" = "$MENU_REAL" ]
     [ ! -e "$HOME/bin/ssh-menu.sh" ]
     ls "$HOME"/bin/ssh-menu.sh.bak-* >/dev/null
 }
@@ -168,7 +170,7 @@ SH
     grep -qx '# >>> sshelf >>>' "$HOME/.bashrc"
     ! grep -q 'script-selector' "$HOME/.bashrc"
     [ ! -L "$HOME/bin/script-menu" ]
-    [ "$(realpath "$HOME/.local/bin/sshelf")" = "$MENU_REAL" ]
+    [ "$(rpath "$HOME/.local/bin/sshelf")" = "$MENU_REAL" ]
 }
 
 @test "migration dry run changes nothing" {
@@ -204,4 +206,24 @@ SH
     run bash -c "printf '\n\nn\nn\n' | '$INSTALL'"
     [[ "$output" == *"Add these lines to your shell startup file yourself"* ]]
     [ ! -s "$HOME/.bashrc" ]
+}
+
+# --- zsh -------------------------------------------------------------------------
+
+@test "with zsh as the login shell the block goes to ~/.zshrc, with bashcompinit" {
+    SHELL=/bin/zsh run "$INSTALL" -y
+    [ "$status" -eq 0 ]
+    grep -q 'bashcompinit' "$HOME/.zshrc"
+    grep -q 'complete -F _sshelf sshelf' "$HOME/.zshrc"
+    grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' "$HOME/.zshrc"
+    [ ! -s "$HOME/.bashrc" ]
+    SHELL=/bin/zsh run "$INSTALL" -y --uninstall
+    ! grep -q 'sshelf' "$HOME/.zshrc"
+}
+
+@test "zsh really loads the completion from the block" {
+    command -v zsh >/dev/null || skip "zsh not installed"
+    SHELL=/bin/zsh run "$INSTALL" -y
+    run zsh -c "source '$HOME/.zshrc'; print -r -- \"\${_comps[sshelf]}\""
+    [[ "$output" == *"_sshelf"* ]]
 }

@@ -12,12 +12,79 @@
 # "sshelf import" converts one-line access scripts into ssh config entries.
 #
 # Uses fzf when it is installed and the terminal is interactive,
-# a numbered menu otherwise. Requires bash >= 4.
+# a numbered menu otherwise. Runs on Linux and macOS; requires bash >= 4
+# (macOS: brew install bash).
+
+if [ -z "${BASH_VERSINFO-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+    printf '%s: needs bash 4 or newer (this is %s).\n' "${0##*/}" "${BASH_VERSION:-not bash}" >&2
+    printf '  macOS: brew install bash   (then open a new terminal)\n' >&2
+    exit 1
+fi
 
 set -euo pipefail
 
 readonly PROG=${0##*/}
-readonly VERSION="3.6.0"
+readonly VERSION="3.7.0"
+
+# ---------------------------------------------------------------------------
+# Portability: the same code on Linux (GNU tools) and macOS (BSD tools).
+# ---------------------------------------------------------------------------
+
+case $(uname -s) in
+    Darwin) readonly PLATFORM=macos ;;
+    *)      readonly PLATFORM=linux ;;
+esac
+
+# install_hint APT_PACKAGE [BREW_PACKAGE]: the install command for this system.
+install_hint() {
+    if [[ $PLATFORM == macos ]]; then
+        printf 'brew install %s' "${2:-$1}"
+    else
+        printf 'sudo apt install %s' "$1"
+    fi
+}
+
+# real_path PATH: absolute path with symlinks resolved; PATH must exist.
+real_path() {
+    local p=$1 target dir n=0
+    while [[ -L $p ]] && (( n++ < 40 )); do
+        target=$(readlink -- "$p")
+        if [[ $target == /* ]]; then p=$target; else p=$(dirname -- "$p")/$target; fi
+    done
+    if [[ -d $p ]]; then
+        (cd -P -- "$p" 2>/dev/null && pwd -P)
+        return
+    fi
+    dir=$(cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P) || return 1
+    printf '%s/%s\n' "${dir%/}" "${p##*/}"
+}
+
+# abs_path PATH: like "realpath -m": absolute and normalised; PATH need not exist.
+abs_path() {
+    local p=$1 part out=""
+    local -a parts kept=()
+    [[ -e $p ]] && { real_path "$p"; return; }
+    [[ $p == /* ]] || p=$PWD/$p
+    IFS=/ read -r -a parts <<< "$p"
+    for part in "${parts[@]}"; do
+        case $part in
+            ''|.) ;;
+            ..) (( ${#kept[@]} )) && unset 'kept[${#kept[@]}-1]' ;;
+            *) kept+=("$part") ;;
+        esac
+    done
+    for part in "${kept[@]}"; do out+=/$part; done
+    printf '%s\n' "${out:-/}"
+}
+
+# file_mode PATH: permission bits in octal (e.g. 600).
+file_mode() { stat -c %a -- "$1" 2>/dev/null || stat -f %Lp -- "$1"; }
+
+# sed_inplace SED_ARGS... FILE: "sed -i" that works with GNU and BSD sed.
+sed_inplace() {
+    local file=${*: -1}
+    sed -i.sshelf-tmp "$@" && rm -f -- "$file.sshelf-tmp"
+}
 
 usage() {
     cat <<EOF
@@ -174,9 +241,9 @@ script_header() {   # script_header FILE -> sets hdr_type, hdr_summary, hdr_args
 
 collect_scripts() {
     local dir=$1 self path rel type
-    self=$(realpath -- "${BASH_SOURCE[0]}" 2>/dev/null || true)
+    self=$(real_path "${BASH_SOURCE[0]}" 2>/dev/null || true)
     while IFS= read -r -d '' path; do
-        [[ -n $self && $(realpath -- "$path") == "$self" ]] && continue
+        [[ -n $self && $(real_path "$path") == "$self" ]] && continue
         rel=${path#"$dir"/}
         script_header "$path"
         type=$hdr_type
@@ -274,31 +341,91 @@ parse_ssh_file() {
 # Keyring: passwords live in the desktop keyring (libsecret), never in files.
 # ---------------------------------------------------------------------------
 
-keyring_available() { command -v secret-tool >/dev/null; }
+# Two keyrings behind one interface: the desktop keyring through libsecret's
+# secret-tool (Linux) and the Keychain through security (macOS). Passwords
+# always travel through stdin, never on a command line. SSHELF_KEYRING
+# (secret-tool | keychain) and SSHELF_KEYCHAIN (a keychain file) override.
+keyring_backend() {
+    if [[ -n ${SSHELF_KEYRING:-} ]]; then printf '%s' "$SSHELF_KEYRING"
+    elif [[ $PLATFORM == macos ]]; then printf keychain
+    else printf secret-tool; fi
+}
+
+keyring_available() {
+    if [[ $(keyring_backend) == keychain ]]; then command -v security >/dev/null
+    else command -v secret-tool >/dev/null; fi
+}
+
+keyring_tool_hint() {
+    if [[ $(keyring_backend) == keychain ]]; then printf 'the security tool of macOS is missing'
+    else printf 'secret-tool not found (%s)' "$(install_hint libsecret-tools)"; fi
+}
 
 keyring_require() {
-    keyring_available ||
-        die "secret-tool not found; install it with: sudo apt install libsecret-tools"
+    keyring_available || die "$(keyring_tool_hint)"
+}
+
+# The keychain file to use, as a trailing argument, if one was chosen.
+keychain_arg() { [[ -n ${SSHELF_KEYCHAIN:-} ]] && printf '%s' "$SSHELF_KEYCHAIN"; return 0; }
+
+keychain_quote() {   # "value" quoted for security -i
+    local v=${1//\\/\\\\}
+    printf '"%s"' "${v//\"/\\\"}"
 }
 
 keyring_store() {
-    printf '%s' "$2" | secret-tool store --label="sshelf: $1" \
-        service sshelf host "$1"
+    if [[ $(keyring_backend) == keychain ]]; then
+        [[ $2 != *$'\n'* ]] || die "passwords with line breaks are not supported in the Keychain"
+        local kc
+        kc=$(keychain_arg)
+        # security -i reads the command from stdin, so the password is not in ps.
+        printf 'add-generic-password -U -s sshelf -a %s -l %s -w %s %s\n' \
+            "$(keychain_quote "$1")" "$(keychain_quote "sshelf: $1")" "$(keychain_quote "$2")" \
+            "${kc:+$(keychain_quote "$kc")}" | security -i >/dev/null
+    else
+        printf '%s' "$2" | secret-tool store --label="sshelf: $1" service sshelf host "$1"
+    fi
 }
 
 # Entries saved before the rename (service "script-selector") are still found.
 keyring_lookup() {
-    local pw
-    pw=$(secret-tool lookup service sshelf host "$1" 2>/dev/null) && [[ -n $pw ]] ||
-        pw=$(secret-tool lookup service script-selector host "$1" 2>/dev/null) || return 1
+    local pw kc
+    if [[ $(keyring_backend) == keychain ]]; then
+        kc=$(keychain_arg)
+        pw=$(security find-generic-password -s sshelf -a "$1" -w ${kc:+"$kc"} 2>/dev/null) || return 1
+    else
+        pw=$(secret-tool lookup service sshelf host "$1" 2>/dev/null) && [[ -n $pw ]] ||
+            pw=$(secret-tool lookup service script-selector host "$1" 2>/dev/null) || return 1
+    fi
     [[ -n $pw ]] && printf '%s' "$pw"
 }
 
 keyring_clear() {
-    local ok=1
-    secret-tool clear service sshelf host "$1" 2>/dev/null && ok=0
-    secret-tool clear service script-selector host "$1" 2>/dev/null && ok=0
+    local ok=1 kc
+    if [[ $(keyring_backend) == keychain ]]; then
+        kc=$(keychain_arg)
+        security delete-generic-password -s sshelf -a "$1" ${kc:+"$kc"} >/dev/null 2>&1 && ok=0
+    else
+        secret-tool clear service sshelf host "$1" 2>/dev/null && ok=0
+        secret-tool clear service script-selector host "$1" 2>/dev/null && ok=0
+    fi
     return "$ok"
+}
+
+# keyring_hosts [SERVICE]: hosts with a stored password, one per line.
+keyring_hosts() {
+    local service=${1:-sshelf} kc
+    if [[ $(keyring_backend) == keychain ]]; then
+        [[ $service == sshelf ]] || return 0
+        kc=$(keychain_arg)
+        security dump-keychain ${kc:+"$kc"} 2>/dev/null | awk '
+            /^keychain:|^class:/ { if (svc == "\"sshelf\"" && acct != "") print acct; svc = ""; acct = "" }
+            /"svce"<blob>=/ { sub(/.*"svce"<blob>=/, ""); svc = $0 }
+            /"acct"<blob>=/ { sub(/.*"acct"<blob>=/, ""); gsub(/^"|"$/, ""); acct = $0 }
+            END { if (svc == "\"sshelf\"" && acct != "") print acct }' | sort -u
+    else
+        secret-tool search --all service "$service" 2>&1 | sed -n 's/^attribute\.host = //p' | sort -u
+    fi
 }
 
 # Connect to a host; hosts marked for the keyring get their password via sshpass.
@@ -307,9 +434,9 @@ connect_ssh() {
     local host=$1 pw=""
     if [[ -n ${ssh_keyring[$host]:-} ]]; then
         if ! command -v sshpass >/dev/null; then
-            warn "sshpass not found (sudo apt install sshpass); ssh will ask for the password"
+            warn "sshpass not found ($(install_hint sshpass hudochenkov/sshpass/sshpass)); ssh will ask for the password"
         elif ! keyring_available; then
-            warn "secret-tool not found (sudo apt install libsecret-tools); ssh will ask for the password"
+            warn "$(keyring_tool_hint); ssh will ask for the password"
         elif pw=$(keyring_lookup "$host") && [[ -n $pw ]]; then
             export SSHPASS=$pw
             exec sshpass -e ssh -o StrictHostKeyChecking=accept-new -- "$host"
@@ -601,7 +728,7 @@ resolve_path() {
     p=${p/#\$HOME/$HOME}
     p=$(expand_tilde "$p")
     [[ $p == /* ]] || p=$base/$p
-    realpath -m -- "$p"
+    abs_path "$p"
 }
 
 # Parse one access script. Sets p_* on success; p_err on failure.
@@ -610,7 +737,7 @@ parse_access_script() {
     local file=$1 line cwd i j n t opt val dest="" has_ssh=0
     local -a tokens
     p_host="" p_user="" p_port="" p_key="" p_jump="" p_pass=0 p_err=""
-    cwd=$(dirname -- "$(realpath -- "$file")")
+    cwd=$(dirname -- "$(real_path "$file")")
     while IFS= read -r line || [[ -n $line ]]; do
         line=$(trim "$line")
         [[ -z $line || $line == \#* ]] && continue
@@ -833,7 +960,9 @@ ask_secret() {   # ask_secret VAR "Question": hidden input, typed twice
 clipboard_copy() {
     local value=$1 secs=${SSHELF_CLIP_SECONDS:-${SCRIPT_SELECTOR_CLIP_SECONDS:-30}}
     local -a copy paste clear
-    if [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v wl-copy >/dev/null; then
+    if [[ ${SSHELF_CLIPBOARD:-} != wl-copy && $PLATFORM == macos ]] && command -v pbcopy >/dev/null; then
+        copy=(pbcopy) paste=(pbpaste) clear=(pbcopy)
+    elif [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v wl-copy >/dev/null; then
         copy=(wl-copy) paste=(wl-paste -n) clear=(wl-copy --clear)
     elif [[ -n ${DISPLAY:-} ]] && command -v xclip >/dev/null; then
         copy=(xclip -selection clipboard) paste=(xclip -o -selection clipboard)
@@ -841,7 +970,7 @@ clipboard_copy() {
     elif [[ -n ${DISPLAY:-} ]] && command -v xsel >/dev/null; then
         copy=(xsel -ib) paste=(xsel -ob) clear=(xsel -cb)
     else
-        die "no clipboard tool found (sudo apt install wl-clipboard); use -p to print it"
+        die "no clipboard tool found ($(install_hint wl-clipboard)); use -p to print it"
     fi
     printf '%s' "$value" | "${copy[@]}"
     (
@@ -861,7 +990,8 @@ add_keyring_marker() {
     n=$(awk -v h="$host" 'tolower($1) == "host" && NF == 2 && $2 == h { print NR; exit }' "$file")
     [[ -n $n ]] || return 1
     cp -p -- "$file" "$file.bak"
-    sed -i "${n}a\\    $KEYRING_MARKER" "$file"
+    awk -v n="$n" -v m="    $KEYRING_MARKER" '{ print } NR == n { print m }' "$file" > "$file.sshelf-tmp" &&
+        cat -- "$file.sshelf-tmp" > "$file" && rm -f -- "$file.sshelf-tmp"
 }
 
 # Make sure ~/.ssh/config includes FILE; offer to add the Include line at the top.
@@ -898,7 +1028,8 @@ pass_usage() {
 Usage: $PROG pass [-p | -e | -r] HOST
 
 Without options, copy the stored password of HOST to the clipboard and clear
-it after 30 seconds. Passwords are kept in the desktop keyring (secret-tool).
+it after 30 seconds. Passwords are kept in the desktop keyring (secret-tool)
+on Linux and in the Keychain on macOS.
 
   -p    Print the password instead.
   -e    Store or replace the password (asked twice, hidden) and mark HOST in
@@ -988,7 +1119,7 @@ join_shared_block() {
         tolower($1) == "identityfile" && ($2 == k1 || $2 == k2) && names > 1 { print line; exit }
     ' "$file")
     [[ -n $n ]] || return 1
-    sed -i "${n}s/\$/ $name/" "$file"
+    sed_inplace "${n}s/\$/ $name/" "$file"
 }
 
 cmd_new() {
@@ -1068,7 +1199,7 @@ cmd_new() {
                     break
                 fi
             done
-            src=$(realpath -- "$src")
+            src=$(real_path "$src")
             key=$keys_dir/${src##*/}
             if [[ $src == "$key" ]]; then
                 src=""                      # already in place
@@ -1083,7 +1214,7 @@ cmd_new() {
             ;;
         3)
             keyring_require
-            command -v sshpass >/dev/null || warn "sshpass is not installed (sudo apt install sshpass); the menu needs it to log in with the stored password"
+            command -v sshpass >/dev/null || warn "sshpass is not installed ($(install_hint sshpass hudochenkov/sshpass/sshpass)); the menu needs it to log in with the stored password"
             ask_secret pw "Password"
             ;;
     esac
@@ -1219,7 +1350,7 @@ cmd_backup() {
         esac
         shift
     done
-    command -v gpg >/dev/null || die "gpg not found (sudo apt install gnupg)"
+    command -v gpg >/dev/null || die "gpg not found ($(install_hint gnupg))"
     out=${out:-$HOME/sshelf-backup-$(date +%Y%m%d).gpg}
     [[ -e $out ]] && die "backup: $out already exists; choose another name with -o"
     gpg_passphrase_args "$pass_file"
@@ -1231,7 +1362,7 @@ cmd_backup() {
     local -A bk_seen=()
     add_file() {
         local path
-        path=$(realpath -m -- "$1")
+        path=$(abs_path "$1")
         [[ -f $path && -z ${bk_seen[$path]:-} ]] || return 0
         if [[ $path != "$HOME"/* ]]; then
             warn "skipped (outside your home): $path"
@@ -1267,18 +1398,18 @@ cmd_backup() {
         if keyring_available; then
             for host in "${!ssh_keyring[@]}"; do
                 if pw=$(keyring_lookup "$host") && [[ -n $pw ]]; then
-                    printf '%s\t%s\n' "$host" "$(printf '%s' "$pw" | base64 -w0)" >> "$stage/passwords.b64"
+                    printf '%s\t%s\n' "$host" "$(printf '%s' "$pw" | base64 | tr -d '\n')" >> "$stage/passwords.b64"
                     n_pw=$((n_pw + 1))
                 else
                     missing_pw+=("$host")
                 fi
             done
         else
-            warn "secret-tool not found: keyring passwords are NOT included"
+            warn "$(keyring_tool_hint): keyring passwords are NOT included"
         fi
     fi
     printf 'sshelf backup\nversion=%s\ndate=%s\nfiles=%d\npasswords=%d\n' \
-        "$VERSION" "$(date -Is)" "${#files[@]}" "$n_pw" > "$stage/MANIFEST"
+        "$VERSION" "$(date +%Y-%m-%dT%H:%M:%S%z)" "${#files[@]}" "$n_pw" > "$stage/MANIFEST"
 
     printf 'Backup contents:\n' >&2
     for f in "${files[@]}"; do printf '  %s\n' "$(tilde_path "$f")" >&2; done
@@ -1312,7 +1443,7 @@ cmd_restore() {
     done
     [[ -n $src ]] || die "restore: give the backup file (see '$PROG restore -h')"
     [[ -f $src ]] || die "restore: file not found: $src"
-    command -v gpg >/dev/null || die "gpg not found (sudo apt install gnupg)"
+    command -v gpg >/dev/null || die "gpg not found ($(install_hint gnupg))"
     gpg_passphrase_args "$pass_file"
 
     make_private_tmp
@@ -1355,7 +1486,7 @@ cmd_restore() {
     for rel in "${differ[@]}"; do printf '  differs    ~/%s  -> kept; restored copy saved as .restored-<date>\n' "$rel" >&2; done
     printf '  %d keyring password(s)\n' "${#pw_hosts[@]}" >&2
     if (( ${#pw_hosts[@]} > 0 )) && ! keyring_available; then
-        warn "secret-tool not found: passwords will NOT be restored (sudo apt install libsecret-tools, then run restore again)"
+        warn "$(keyring_tool_hint): passwords will NOT be restored (install it, then run restore again)"
     fi
     if [[ -z $pass_file ]]; then
         confirm "Apply?" y || die "cancelled; nothing was changed"
@@ -1488,7 +1619,8 @@ cmd_share() {
 
     # Key login: encrypted archive with the key and connect.sh.
     [[ -f $key ]] || die "share: key not found: $(tilde_path "$key")"
-    command -v 7z >/dev/null || die "7z not found; install it with: sudo apt install 7zip"
+    local sevenzip
+    sevenzip=$(command -v 7z || command -v 7zz) || die "7z not found; install it with: $(install_hint 7zip sevenzip)"
     out=${out:-$HOME/share-$host-$(date +%Y%m%d).7z}
     [[ -e $out ]] && die "share: $out already exists; choose another name with -o"
 
@@ -1536,7 +1668,7 @@ EOF
     pw=$(random_password)
     # 7z reads the password from stdin when -p has no value: never on the command line.
     ( cd "$stage" && umask 077 &&
-      printf '%s\n%s\n' "$pw" "$pw" | 7z a -t7z -mhe=on -bso0 -bsp0 -p "$out" "$host" >/dev/null ) ||
+      printf '%s\n%s\n' "$pw" "$pw" | "$sevenzip" a -t7z -mhe=on -bso0 -bsp0 -p "$out" "$host" >/dev/null ) ||
         { rm -f -- "$out"; die "share: could not create the archive"; }
     chmod 600 -- "$out"
     printf 'Archive: %s (AES-256, file names hidden)\n' "$(tilde_path "$out")" >&2
@@ -1619,7 +1751,7 @@ etc_hosts_apply() {
     local new_file=$1 file stamp
     file=$(etc_hosts_file)
     printf '\nChanges to %s:\n' "$file" >&2
-    diff -u --label "$file" --label "$file (new)" "$file" "$new_file" | tail -n +3 >&2 || true
+    diff -u "$file" "$new_file" | tail -n +3 >&2 || true
     confirm "Apply?" y || die "cancelled; nothing was changed"
     stamp=$(date +%Y%m%d-%H%M%S)
     if [[ -w $file && -w $(dirname -- "$file") ]]; then
@@ -1760,7 +1892,7 @@ cmd_doctor() {
     # perm PATH MAX_MODE LABEL: warn when group/other have more than allowed
     perm() {
         [[ -e $1 ]] || return 0
-        mode=$(stat -c %a -- "$1")
+        mode=$(file_mode "$1")
         if (( (8#$mode & ~8#$2) & 8#077 )); then
             wrn "$3 $(tilde_path "$1") is $mode; should be $2 (chmod $2 $(tilde_path "$1"))"
             fixes+=("$2 $1")
@@ -1772,19 +1904,25 @@ cmd_doctor() {
     printf '%s doctor\n' "$PROG"
 
     section "Tools"
-    if command -v ssh >/dev/null; then ok "ssh"; else bad "ssh not found (sudo apt install openssh-client)"; fi
-    local t pkg why
-    while IFS='|' read -r t pkg why; do
-        if command -v "$t" >/dev/null; then ok "$t"; else info "$t not installed ($why): sudo apt install $pkg"; fi
+    if command -v ssh >/dev/null; then ok "ssh"; else bad "ssh not found ($(install_hint openssh-client openssh))"; fi
+    local t pkg brew why
+    while IFS='|' read -r t pkg brew why; do
+        [[ $t == secret-tool && $(keyring_backend) == keychain ]] && continue
+        if [[ $t == 7z ]] && command -v 7zz >/dev/null; then t=7zz; fi
+        if command -v "$t" >/dev/null; then ok "$t"; else info "$t not installed ($why): $(install_hint "$pkg" "$brew")"; fi
     done <<'TOOLS'
-fzf|fzf|fuzzy search in the menu
-sshpass|sshpass|log in with keyring passwords
-secret-tool|libsecret-tools|keyring passwords
-7z|7zip|share key accesses
-gpg|gnupg|backup and restore
+fzf|fzf|fzf|fuzzy search in the menu
+tmux|tmux|tmux|open several accesses at once (-m)
+sshpass|sshpass|hudochenkov/sshpass/sshpass|log in with keyring passwords
+secret-tool|libsecret-tools|-|keyring passwords
+7z|7zip|sevenzip|share key accesses
+gpg|gnupg|gnupg|backup and restore
 TOOLS
-    if ! command -v wl-copy >/dev/null && ! command -v xclip >/dev/null && ! command -v xsel >/dev/null; then
-        info "no clipboard tool (copying passwords): sudo apt install wl-clipboard"
+    if [[ $(keyring_backend) == keychain ]]; then
+        if command -v security >/dev/null; then ok "Keychain (security)"; else bad "$(keyring_tool_hint)"; fi
+    fi
+    if ! command -v pbcopy >/dev/null && ! command -v wl-copy >/dev/null && ! command -v xclip >/dev/null && ! command -v xsel >/dev/null; then
+        info "no clipboard tool (copying passwords): $(install_hint wl-clipboard)"
     fi
 
     section "Permissions"
@@ -1828,7 +1966,7 @@ TOOLS
 
     section "Keyring"
     if ! keyring_available; then
-        info "secret-tool not installed: keyring not checked"
+        info "$(keyring_tool_hint): keyring not checked"
     else
         for host in "${!ssh_keyring[@]}"; do
             if keyring_lookup "$host" >/dev/null; then ok "$host has a stored password"
@@ -1837,7 +1975,7 @@ TOOLS
         while IFS= read -r host; do
             [[ -n $host && -z ${ssh_seen_hosts[$host]:-} ]] &&
                 info "password stored for '$host', which is not in your ssh config ($PROG pass -r $host)"
-        done < <(secret-tool search --all service sshelf 2>&1 | sed -n 's/^attribute\.host = //p' | sort -u)
+        done < <(keyring_hosts sshelf)
         (( ${#ssh_keyring[@]} > 0 )) || info "no hosts use the keyring"
     fi
 
@@ -1872,7 +2010,7 @@ TOOLS
         done < <(find -L "$d" -type f \( -name '*.sh' -o -perm -u+x \) -print0 2>/dev/null)
         while IFS= read -r -d '' f; do
             is_private_key "$f" || continue
-            wrn "$(tilde_path "$f") is a private key outside ~/.ssh ($(stat -c %a -- "$f")); keep keys in $(tilde_path "$keys_dir") or delete unused ones (shred -u)"
+            wrn "$(tilde_path "$f") is a private key outside ~/.ssh ($(file_mode "$f")); keep keys in $(tilde_path "$keys_dir") or delete unused ones (shred -u)"
             leak=1
         done < <(find -L "$d" -type f ! -name '*.sh' ! -name '*.pub' -size -20k -print0 2>/dev/null)
         (( leak )) || ok "no secrets found in $(tilde_path "$d")"
@@ -1899,7 +2037,7 @@ TOOLS
     local legacy=0
     [[ -d ${XDG_CONFIG_HOME:-$HOME/.config}/script-selector ]] && { wrn "$(tilde_path "${XDG_CONFIG_HOME:-$HOME/.config}/script-selector") still exists (run ./install.sh to migrate)"; legacy=1; }
     [[ -f $HOME/.ssh/config.d/script-selector.conf ]] && { wrn "$(tilde_path "$HOME/.ssh/config.d/script-selector.conf") still exists (run ./install.sh to migrate)"; legacy=1; }
-    if keyring_available && secret-tool search --all service script-selector 2>&1 | grep -q '^attribute\.host'; then
+    if keyring_available && [[ -n $(keyring_hosts script-selector) ]]; then
         wrn "keyring entries under the old name (run ./install.sh to migrate)"; legacy=1
     fi
     (( legacy )) || ok "nothing left from the old name"
@@ -1973,7 +2111,7 @@ tmux() { command "${SSHELF_TMUX:-tmux}" "$@"; }
 pane_command() {   # pane_command INDEX
     local i=$1 self var
     local -a cmd=(env)
-    self=$(realpath -- "${BASH_SOURCE[0]}")
+    self=$(real_path "${BASH_SOURCE[0]}")
     for var in HOME XDG_CONFIG_HOME SSHELF_CONFIG SSH_AUTH_SOCK; do
         [[ -n ${!var:-} ]] && cmd+=("$var=${!var}")
     done
@@ -2052,7 +2190,7 @@ run_multi() {
     local i arg any_filter=0
     local -a cand=() sel=() found=()
     command -v "${SSHELF_TMUX:-tmux}" >/dev/null ||
-        die "-m opens the accesses in tmux, which is not installed (sudo apt install tmux; macOS: brew install tmux)"
+        die "-m opens the accesses in tmux, which is not installed ($(install_hint tmux); macOS: brew install tmux)"
     for i in "${!labels[@]}"; do [[ ${types[i]} == "$ACCESS_TYPE" ]] && cand+=("$i"); done
     (( ${#cand[@]} )) || die "-m opens accesses, and there are none"
 
@@ -2199,7 +2337,7 @@ main() {
     if (( ${#view[@]} == 0 )); then
         if [[ -n $only_type ]]; then
             local known
-            known=$(printf '%s\n' "${types[@]}" | sort -u | paste -sd ' ')
+            known=$(printf '%s\n' "${types[@]}" | sort -u | paste -sd ' ' -)
             die "no entries of type '$only_type' (types: $known)"
         fi
         die "no entries match '$filter'"

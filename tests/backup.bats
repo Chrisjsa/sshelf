@@ -3,6 +3,7 @@
 # "home" plays the old computer, "home2" the new one.
 
 MENU="$BATS_TEST_DIRNAME/../sshelf"
+load helpers
 
 use_home() {   # use_home DIR: point HOME and the fake tools at DIR
     export HOME="$1" XDG_CONFIG_HOME="$1/.config" GNUPGHOME="$1/.gnupg"
@@ -53,7 +54,7 @@ teardown() {
 @test "round trip: files, permissions and keyring passwords arrive on a new computer" {
     run "$MENU" backup -o "$BACKUP" --passphrase-file "$PASS"
     [ "$status" -eq 0 ]
-    [ "$(stat -c %a "$BACKUP")" = "600" ]
+    [ "$(mode "$BACKUP")" = "600" ]
 
     use_home "$BATS_TEST_TMPDIR/home2"
     run "$MENU" restore --passphrase-file "$PASS" "$BACKUP"
@@ -64,10 +65,10 @@ teardown() {
     cmp "$old/.ssh/config.d/sshelf.conf" "$HOME/.ssh/config.d/sshelf.conf"
     cmp "$old/.ssh/keys/team-a.pem" "$HOME/.ssh/keys/team-a.pem"
     cmp "$old/.config/sshelf/config" "$HOME/.config/sshelf/config"
-    [ "$(stat -c %a "$HOME/.ssh/keys/team-a.pem")" = "600" ]
-    [ "$(stat -c %a "$HOME/.ssh/keys/team-a.pem.pub")" = "644" ]
-    [ "$(stat -c %a "$HOME/.ssh")" = "700" ]
-    [ "$(stat -c %a "$HOME/.ssh/keys")" = "700" ]
+    [ "$(mode "$HOME/.ssh/keys/team-a.pem")" = "600" ]
+    [ "$(mode "$HOME/.ssh/keys/team-a.pem.pub")" = "644" ]
+    [ "$(mode "$HOME/.ssh")" = "700" ]
+    [ "$(mode "$HOME/.ssh/keys")" = "700" ]
     [ "$(cat "$HOME/.keyring/qa-shop")" = "qa-PASSWORD-456" ]
     [ ! -e "$HOME/scripts/task.sh" ]
 
@@ -81,7 +82,7 @@ ssh/qa-shop" ]
     "$MENU" backup -o "$BACKUP" --passphrase-file "$PASS" 2>/dev/null
     ! grep -aq 'KEYMATERIAL-123' "$BACKUP"
     ! grep -aq 'qa-PASSWORD-456' "$BACKUP"
-    ! grep -aq "$(printf 'qa-PASSWORD-456' | base64 -w0)" "$BACKUP"
+    ! grep -aq "$(printf 'qa-PASSWORD-456' | b64)" "$BACKUP"
     ! grep -aq '192.0.2.11' "$BACKUP"
 }
 
@@ -127,7 +128,7 @@ ssh/qa-shop" ]
     T="$BATS_TEST_TMPDIR/craft"
     mkdir -p "$T/home"
     printf 'x\n' > "$T/evil"
-    tar -C "$T" -czf "$T/bad.tgz" --transform='s,^evil$,home/../../evil,' evil
+    tar -C "$T" -czf "$T/bad.tgz" "$(tar_rename evil home/../../evil)" evil
     gpg --quiet --batch --pinentry-mode loopback --passphrase-file "$PASS" --symmetric -o "$T/bad.gpg" "$T/bad.tgz"
     run "$MENU" restore --passphrase-file "$PASS" "$T/bad.gpg"
     [ "$status" -eq 1 ]

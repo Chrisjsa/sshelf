@@ -9,14 +9,49 @@
 # The command is a symlink to sshelf in this repository, so "git pull"
 # updates it. Running the installer again is safe: nothing is duplicated.
 
+if [ -z "${BASH_VERSINFO-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+    printf 'install.sh: needs bash 4 or newer (this is %s).\n' "${BASH_VERSION:-not bash}" >&2
+    printf '  macOS: brew install bash, then run: bash ./install.sh\n' >&2
+    exit 1
+fi
+
 set -euo pipefail
 
+case $(uname -s) in
+    Darwin) readonly PLATFORM=macos ;;
+    *)      readonly PLATFORM=linux ;;
+esac
+
+# real_path PATH: absolute path with symlinks resolved (GNU and BSD alike).
+real_path() {
+    local p=$1 target dir n=0
+    while [[ -L $p ]] && (( n++ < 40 )); do
+        target=$(readlink -- "$p")
+        if [[ $target == /* ]]; then p=$target; else p=$(dirname -- "$p")/$target; fi
+    done
+    if [[ -d $p ]]; then (cd -P -- "$p" 2>/dev/null && pwd -P); return; fi
+    dir=$(cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P) || return 1
+    printf '%s/%s\n' "${dir%/}" "${p##*/}"
+}
+
+# sed_inplace SED_ARGS... FILE: "sed -i" for GNU and BSD sed.
+sed_inplace() {
+    local file=${*: -1}
+    sed -i.sshelf-tmp "$@" && rm -f -- "$file.sshelf-tmp"
+}
+
 readonly PROG=${0##*/}
-REPO_DIR=$(cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")" && pwd)
+REPO_DIR=$(cd -- "$(dirname -- "$(real_path "${BASH_SOURCE[0]}")")" && pwd)
 readonly REPO_DIR
 readonly MENU="$REPO_DIR/sshelf"
 readonly CONFIG_FILE="${SSHELF_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/sshelf/config}"
 readonly BASHRC="$HOME/.bashrc"
+# The startup file of the login shell gets the block: ~/.zshrc for zsh
+# (the macOS default), ~/.bashrc otherwise. SSHELF_RC overrides it.
+if [[ -n ${SSHELF_RC:-} ]]; then RC_FILE=$SSHELF_RC
+elif [[ ${SHELL##*/} == zsh ]]; then RC_FILE=$HOME/.zshrc
+else RC_FILE=$BASHRC; fi
+readonly RC_FILE
 readonly MARK_BEGIN="# >>> sshelf >>>"
 readonly MARK_END="# <<< sshelf <<<"
 readonly OLD_NAMES=(ssh-menu.sh ssh-menu menu.sh)
@@ -98,7 +133,7 @@ in_path() {
     return 1
 }
 
-points_to_us() { [[ -L $1 && $(realpath -- "$1" 2>/dev/null) == "$(realpath -- "$MENU")" ]]; }
+points_to_us() { [[ -L $1 && $(real_path "$1" 2>/dev/null) == "$(real_path "$MENU")" ]]; }
 
 expand() { local p=${1/#\~/$HOME}; printf '%s' "${p%/}"; }
 
@@ -164,7 +199,7 @@ migrate_legacy() {
         elif confirm "Move the old config folder $(tilde "$old_cfg_dir") to $(tilde "$new_cfg_dir")?" y; then
             do_run mv -- "$old_cfg_dir" "$new_cfg_dir"
             if [[ -f $CONFIG_FILE ]]; then
-                do_run sed -i "s#config\.d/$LEGACY\.conf#config.d/sshelf.conf#g" "$CONFIG_FILE"
+                do_run sed_inplace "s#config\.d/$LEGACY\.conf#config.d/sshelf.conf#g" "$CONFIG_FILE"
             fi
         fi
     fi
@@ -174,14 +209,14 @@ migrate_legacy() {
         do_run mv -- "$old_hosts" "$new_hosts"
         if [[ -f $HOME/.ssh/config ]] && grep -q "config\.d/$LEGACY\.conf" "$HOME/.ssh/config"; then
             do_run cp -p -- "$HOME/.ssh/config" "$HOME/.ssh/config.bak-$stamp"
-            do_run sed -i "s#config\.d/$LEGACY\.conf#config.d/sshelf.conf#g" "$HOME/.ssh/config"
+            do_run sed_inplace "s#config\.d/$LEGACY\.conf#config.d/sshelf.conf#g" "$HOME/.ssh/config"
         fi
     fi
 
     mapfile -t files < <(grep -lsxF "    # $LEGACY: keyring" "$HOME/.ssh/config" "$HOME"/.ssh/config.d/* 2>/dev/null || true)
     if (( ${#files[@]} > 0 )) && confirm "Update the keyring marker in ${#files[@]} ssh config file(s)?" y; then
         for f in "${files[@]}"; do
-            do_run sed -i "s/^    # $LEGACY: keyring\$/    # sshelf: keyring/" "$f"
+            do_run sed_inplace "s/^    # $LEGACY: keyring\$/    # sshelf: keyring/" "$f"
         done
     fi
 
@@ -209,15 +244,14 @@ migrate_legacy() {
     if [[ -f $BASHRC ]] && grep -qxF "$LEGACY_MARK_BEGIN" "$BASHRC" &&
         confirm "Rename the PATH block in ~/.bashrc to the new name?" y; then
         do_run cp -p -- "$BASHRC" "$BASHRC.bak-$stamp"
-        do_run sed -i "s/^$LEGACY_MARK_BEGIN\$/$MARK_BEGIN/; s/^$LEGACY_MARK_END\$/$MARK_END/" "$BASHRC"
+        do_run sed_inplace "s/^$LEGACY_MARK_BEGIN\$/$MARK_BEGIN/; s/^$LEGACY_MARK_END\$/$MARK_END/" "$BASHRC"
     fi
     return 0
 }
 
 check_dependencies() {
     local cmd missing=() optional=()
-    (( BASH_VERSINFO[0] >= 4 )) || die "bash 4 or newer is required (found $BASH_VERSION)"
-    for cmd in find realpath sort awk sed ssh; do
+    for cmd in find sort awk sed ssh; do
         command -v "$cmd" >/dev/null || missing+=("$cmd")
     done
     (( ${#missing[@]} == 0 )) || die "missing required commands: ${missing[*]}"
@@ -232,25 +266,33 @@ check_dependencies() {
         fi
     }
     report fzf fzf "fuzzy search in the menu"
-    report sshpass sshpass "log in with keyring passwords"
-    report secret-tool libsecret-tools "keyring passwords"
-    if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
-        report wl-copy wl-clipboard "copy passwords to the clipboard"
+    report tmux tmux "open several accesses at once (-m)"
+    if [[ $PLATFORM == macos ]]; then
+        report sshpass hudochenkov/sshpass/sshpass "log in with keyring passwords (third-party tap)"
+        report security - "Keychain passwords (part of macOS)"
+        report pbcopy - "copy passwords to the clipboard (part of macOS)"
+        local -a brew_pkgs=()
+        for cmd in "${optional[@]}"; do [[ $cmd != - ]] && brew_pkgs+=("$cmd"); done
+        (( ${#brew_pkgs[@]} == 0 )) || say "  Install them with: brew install ${brew_pkgs[*]}"
     else
-        report xclip xclip "copy passwords to the clipboard"
-    fi
-    if (( ${#optional[@]} > 0 )); then
-        say "  Install them with: sudo apt install ${optional[*]}"
+        report sshpass sshpass "log in with keyring passwords"
+        report secret-tool libsecret-tools "keyring passwords"
+        if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+            report wl-copy wl-clipboard "copy passwords to the clipboard"
+        else
+            report xclip xclip "copy passwords to the clipboard"
+        fi
+        (( ${#optional[@]} == 0 )) || say "  Install them with: sudo apt install ${optional[*]}"
     fi
     say ""
 }
 
-# The marked block in ~/.bashrc: the PATH line (only when DIR is not in PATH
+# The marked block in the shell startup file (RC_FILE): the PATH line (only when DIR is not in PATH
 # already) and the Tab completion for NAME. Replaced as a whole, after asking.
 ensure_bashrc_block() {
     local dir=$1 name=$2 path_line="" comp_file comp_line current="" wanted stamp line
-    if [[ -f $BASHRC ]] && grep -qxF "$MARK_BEGIN" "$BASHRC"; then
-        current=$(sed -n "/^$MARK_BEGIN\$/,/^$MARK_END\$/{/^$MARK_BEGIN\$/d;/^$MARK_END\$/d;p}" "$BASHRC")
+    if [[ -f $RC_FILE ]] && grep -qxF "$MARK_BEGIN" "$RC_FILE"; then
+        current=$(sed -n "/^$MARK_BEGIN\$/,/^$MARK_END\$/{/^$MARK_BEGIN\$/d;/^$MARK_END\$/d;p;}" "$RC_FILE")
     fi
     # Keep a PATH line we added before (removing it would break the next shell).
     path_line=$(grep -m1 '^export PATH=' <<< "$current" || true)
@@ -265,27 +307,32 @@ ensure_bashrc_block() {
     comp_file=$REPO_DIR/completions/sshelf.bash
     if [[ $comp_file == "$HOME"/* ]]; then comp_file="\$HOME/${comp_file#"$HOME"/}"; fi
     comp_line="[[ -r \"$comp_file\" ]] && . \"$comp_file\" && complete -F _sshelf $name   # Tab completion"
+    if [[ $RC_FILE == *zshrc ]]; then
+        # zsh runs the bash completion through bashcompinit (needs compinit first).
+        comp_line="(( \$+functions[compdef] )) || { autoload -Uz compinit && compinit; }; autoload -U +X bashcompinit && bashcompinit
+$comp_line"
+    fi
     wanted=$(printf '%s\n%s' "$path_line" "$comp_line" | sed '/^$/d')
 
     [[ $current == "$wanted" ]] && return 0
-    say "Block for $name in ~/.bashrc (PATH and Tab completion):"
+    say "Block for $name in $(tilde "$RC_FILE") (PATH and Tab completion):"
     while IFS= read -r line; do say "  $line"; done <<< "$wanted"
-    if ! confirm "Write it to ~/.bashrc?" y; then
+    if ! confirm "Write it to $(tilde "$RC_FILE")?" y; then
         say "Add these lines to your shell startup file yourself:"
         while IFS= read -r line; do say "  $line"; done <<< "$wanted"
         return 0
     fi
     if (( dry_run )); then
-        say "  [dry-run] write the block to ~/.bashrc"
+        say "  [dry-run] write the block to $(tilde "$RC_FILE")"
         return 0
     fi
     if [[ -n $current ]]; then
         stamp=$(date +%Y%m%d-%H%M%S)
-        cp -p -- "$BASHRC" "$BASHRC.bak-$stamp"
-        sed -i "/^$MARK_BEGIN\$/,/^$MARK_END\$/d" "$BASHRC"
+        cp -p -- "$RC_FILE" "$RC_FILE.bak-$stamp"
+        sed_inplace "/^$MARK_BEGIN\$/,/^$MARK_END\$/d" "$RC_FILE"
     fi
-    printf '\n%s\n%s\n%s\n' "$MARK_BEGIN" "$wanted" "$MARK_END" >> "$BASHRC"
-    say "Written. Open a new terminal, or run: source ~/.bashrc"
+    printf '\n%s\n%s\n%s\n' "$MARK_BEGIN" "$wanted" "$MARK_END" >> "$RC_FILE"
+    say "Written. Open a new terminal, or run: source $(tilde "$RC_FILE")"
 }
 
 write_config() {
@@ -428,17 +475,19 @@ do_uninstall() {
     (( removed )) || say "No installed command found."
 
     if [[ -f $BASHRC ]] && grep -qxF "$LEGACY_MARK_BEGIN" "$BASHRC"; then
-        do_run sed -i "/^$LEGACY_MARK_BEGIN\$/,/^$LEGACY_MARK_END\$/d" "$BASHRC"
+        do_run sed_inplace "/^$LEGACY_MARK_BEGIN\$/,/^$LEGACY_MARK_END\$/d" "$BASHRC"
     fi
-    if [[ -f $BASHRC ]] && grep -qxF "$MARK_BEGIN" "$BASHRC"; then
-        say "Removing the sshelf block (PATH, Tab completion) from ~/.bashrc (backup: ~/.bashrc.bak)"
+    local rc
+    for rc in "$BASHRC" "$HOME/.zshrc"; do
+        if [[ ! -f $rc ]] || ! grep -qxF "$MARK_BEGIN" "$rc"; then continue; fi
+        say "Removing the sshelf block (PATH, Tab completion) from $(tilde "$rc") (backup: $(tilde "$rc").bak)"
         if (( dry_run )); then
-            say "  [dry-run] delete the sshelf block from ~/.bashrc"
+            say "  [dry-run] delete the sshelf block from $(tilde "$rc")"
         else
-            cp -p -- "$BASHRC" "$BASHRC.bak"
-            sed -i "/^$MARK_BEGIN\$/,/^$MARK_END\$/d" "$BASHRC"
+            cp -p -- "$rc" "$rc.bak"
+            sed_inplace "/^$MARK_BEGIN\$/,/^$MARK_END\$/d" "$rc"
         fi
-    fi
+    done
     say "Kept: $(tilde "$CONFIG_FILE"), your ssh config, keys and keyring passwords."
 }
 

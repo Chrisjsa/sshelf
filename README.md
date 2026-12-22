@@ -22,14 +22,28 @@ hosts in one menu. Pick an entry and it runs the script or opens the SSH session
 - Completes with Tab: entry names, hosts, types, subcommands and options.
 - Uses [fzf](https://github.com/junegunn/fzf) when it is installed, a numbered menu otherwise.
 - Reads its settings from a flag, an environment variable or a config file. You never edit the script.
-- Passes `shellcheck` and has a [bats](https://github.com/bats-core/bats-core) test suite.
+- Runs on Linux and macOS, and passes `shellcheck` and a [bats](https://github.com/bats-core/bats-core)
+  test suite on both in CI.
 
-Requires Bash 4+ and GNU coreutils/findutils (any modern Linux). Password logins also need
-`sshpass`, `secret-tool` and a clipboard tool:
+### Requirements
+
+**Linux:** Bash 4+ (any modern distribution). Password logins also need `sshpass`, `secret-tool` and
+a clipboard tool:
 
 ```bash
-sudo apt install sshpass libsecret-tools wl-clipboard 7zip   # xclip instead of wl-clipboard on X11
+sudo apt install sshpass libsecret-tools wl-clipboard 7zip tmux   # xclip instead of wl-clipboard on X11
 ```
+
+**macOS:** macOS ships Bash 3.2, so install a current one with [Homebrew](https://brew.sh). Passwords
+go to the Keychain, and the clipboard is `pbcopy`. Both come with macOS.
+
+```bash
+brew install bash sevenzip tmux
+brew install hudochenkov/sshpass/sshpass   # optional, for password logins; a third-party tap
+```
+
+`install.sh` writes its block to `~/.zshrc` when zsh is your shell, the macOS default, and Tab
+completion works there too.
 
 ## Install
 
@@ -37,7 +51,7 @@ sudo apt install sshpass libsecret-tools wl-clipboard 7zip   # xclip instead of 
 git clone https://github.com/Chrisjsa/sshelf.git
 cd sshelf
 ./install.sh --dry-run   # optional: see what it would do
-./install.sh
+./install.sh             # macOS: bash ./install.sh, if bash 4+ is not first in PATH yet
 ```
 
 The installer needs no sudo, and running it again is safe. It:

@@ -6,12 +6,37 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install shellcheck, bats and 7zip
-        run: sudo apt-get update && sudo apt-get install -y shellcheck bats 7zip
+
+      - name: Install tools (Ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y shellcheck bats 7zip tmux zsh
+
+      - name: Install tools (macOS)
+        if: runner.os == 'macOS'
+        # macOS ships bash 3.2; sshelf needs bash 4+, like its users will.
+        run: brew install bash bats-core shellcheck sevenzip tmux gnupg
+
       - name: Lint
         run: shellcheck sshelf install.sh completions/sshelf.bash
+
       - name: Test
-        run: bats tests/
+        # Each failing test also becomes an annotation, readable on the run's page.
+        run: |
+          bash --version | head -1
+          set +e
+          bats --tap tests/ | tee bats.tap
+          status=${PIPESTATUS[0]}
+          # Properties escape % : , and the message escapes %, as workflow commands require.
+          awk '/^not ok/ { if (msg) print msg; t = $0; gsub(/%/, "%25", t); gsub(/:/, "%3A", t); gsub(/,/, "%2C", t)
+                           msg = "::error title=" t "::"; next }
+               /^# / && msg { sub(/^# /, ""); gsub(/%/, "%25"); msg = msg $0 "%0A"; next }
+               { if (msg) print msg; msg = "" }
+               END { if (msg) print msg }' bats.tap
+          exit "$status"

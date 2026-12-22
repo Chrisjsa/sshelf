@@ -3,6 +3,7 @@
 # scripts or SSH config are read. A fake `ssh` on PATH records its arguments.
 
 MENU="$BATS_TEST_DIRNAME/../sshelf"
+load helpers
 
 setup() {
     export HOME="$BATS_TEST_TMPDIR/home"
@@ -254,7 +255,7 @@ Host app-01 app-02
     printf 'Include config.d/*.conf\n' > "$HOME/.ssh/config"
     run "$MENU" import -o "$HOME/.ssh/config.d/access.conf" "$HOME/access"
     [ "$status" -eq 0 ]
-    [ "$(stat -c %a "$HOME/.ssh/config.d/access.conf")" = "600" ]
+    [ "$(mode "$HOME/.ssh/config.d/access.conf")" = "600" ]
     [[ "$output" == *"Include config.d/access.conf"* ]]
 
     run "$MENU" import -o "$HOME/.ssh/config.d/access.conf" "$HOME/access"
@@ -316,7 +317,7 @@ fake_private_key() {
     [ "$status" -eq 0 ]
     [[ "$output" != *"s3cret"* ]]
     conf="$HOME/.ssh/config.d/sshelf.conf"
-    [ "$(stat -c %a "$conf")" = "600" ]
+    [ "$(mode "$conf")" = "600" ]
     [ "$(cat "$conf")" = "
 Host qa-shop
     HostName 192.0.2.50
@@ -338,8 +339,8 @@ Host qa-shop
     run bash -c "printf 'client-x\nclient.example.test\ndeploy\n\n2\n~/Downloads/client-x.pem\n\ny\nn\n' | '$MENU' new"
     [ "$status" -eq 0 ]
     [ ! -e "$HOME/Downloads/client-x.pem" ]
-    [ "$(stat -c %a "$HOME/.ssh/keys/client-x.pem")" = "600" ]
-    [ "$(stat -c %a "$HOME/.ssh/keys")" = "700" ]
+    [ "$(mode "$HOME/.ssh/keys/client-x.pem")" = "600" ]
+    [ "$(mode "$HOME/.ssh/keys")" = "700" ]
     [ "$(cat "$HOME/.ssh/config.d/sshelf.conf")" = "
 Host client-x
     HostName client.example.test
@@ -522,31 +523,31 @@ CFG
 }
 
 @test "share of a key host: encrypted 7z with the key and a working connect.sh" {
-    command -v 7z >/dev/null || skip "7z not installed"
+    has_7z || skip "7z not installed"
     share_setup
     run bash -c "printf 'y\n' | '$MENU' share -p -o '$BATS_TEST_TMPDIR/db.7z' db"
     [ "$status" -eq 0 ]
-    [ "$(stat -c %a "$BATS_TEST_TMPDIR/db.7z")" = "600" ]
+    [ "$(mode "$BATS_TEST_TMPDIR/db.7z")" = "600" ]
     pw=$(sed -n 's/^Archive password: //p' <<< "$output")
     [ ${#pw} -eq 24 ]
 
     # file names are hidden without the password
-    run 7z l -pwrong "$BATS_TEST_TMPDIR/db.7z"
+    run sevenzip l -pwrong "$BATS_TEST_TMPDIR/db.7z"
     [ "$status" -ne 0 ]
 
     mkdir "$BATS_TEST_TMPDIR/x"
-    7z x -p"$pw" -o"$BATS_TEST_TMPDIR/x" "$BATS_TEST_TMPDIR/db.7z" >/dev/null
+    sevenzip x -p"$pw" -o"$BATS_TEST_TMPDIR/x" "$BATS_TEST_TMPDIR/db.7z" >/dev/null
     d="$BATS_TEST_TMPDIR/x/db"
     cmp "$d/solo.pem" "$HOME/.ssh/keys/solo.pem"
     grep -q 'ssh -i solo.pem -o IdentitiesOnly=yes -p 2200 admin@db.example.test' "$d/README.txt"
     chmod 644 "$d/solo.pem"            # as after a careless unzip
     run "$d/connect.sh"
     [ "$output" = "ssh -i solo.pem -o IdentitiesOnly=yes -p 2200 admin@db.example.test" ]
-    [ "$(stat -c %a "$d/solo.pem")" = "600" ]
+    [ "$(mode "$d/solo.pem")" = "600" ]
 }
 
 @test "share warns when the key opens other hosts, and stops if you say no" {
-    command -v 7z >/dev/null || skip "7z not installed"
+    has_7z || skip "7z not installed"
     share_setup
     run bash -c "printf 'n\n' | '$MENU' share -o '$BATS_TEST_TMPDIR/a.7z' app-02"
     [ "$status" -eq 1 ]
@@ -555,7 +556,7 @@ CFG
 }
 
 @test "share keeps ProxyJump and warns about it" {
-    command -v 7z >/dev/null || skip "7z not installed"
+    has_7z || skip "7z not installed"
     share_setup
     run bash -c "printf 'y\ny\n' | '$MENU' share -p -o '$BATS_TEST_TMPDIR/b.7z' app-01"
     [ "$status" -eq 0 ]
@@ -564,7 +565,7 @@ CFG
 }
 
 @test "share never overwrites an existing archive" {
-    command -v 7z >/dev/null || skip "7z not installed"
+    has_7z || skip "7z not installed"
     share_setup
     touch "$BATS_TEST_TMPDIR/db.7z"
     run "$MENU" share -o "$BATS_TEST_TMPDIR/db.7z" db
@@ -608,7 +609,7 @@ etc_setup() {
     [[ "$output" == *"+192.0.2.50"*"qa-shop.internal"* ]]
     head -5 "$SSHELF_ETC_HOSTS" | cmp - "$BATS_TEST_TMPDIR/etc-hosts.orig"
     grep -q '^# BEGIN sshelf' "$SSHELF_ETC_HOSTS"
-    grep -qP '^192\.0\.2\.50\tqa-shop\.internal$' "$SSHELF_ETC_HOSTS"
+    grep -qx "192.0.2.50"$'\t'"qa-shop.internal" "$SSHELF_ETC_HOSTS"
     grep -qx '# END sshelf' "$SSHELF_ETC_HOSTS"
     ls "$SSHELF_ETC_HOSTS".sshelf-bak-* >/dev/null
 
@@ -675,7 +676,7 @@ etc_setup() {
     etc_setup
     run bash -c "printf 'qa-api\n192.0.2.70\n\n\n4\ny\ny\ny\n\ny\n' | '$MENU' new"
     [ "$status" -eq 0 ]
-    grep -qP '^192\.0\.2\.70\tqa-api\.internal$' "$SSHELF_ETC_HOSTS"
+    grep -qx "192.0.2.70"$'\t'"qa-api.internal" "$SSHELF_ETC_HOSTS"
 }
 
 @test "etc-hosts notes loopback addresses but still adds them (tunnels)" {
@@ -683,7 +684,7 @@ etc_setup() {
     run bash -c "printf 'y\n' | '$MENU' etc-hosts add tunnel.internal 127.0.0.1"
     [ "$status" -eq 0 ]
     [[ "$output" == *"loopback"* ]]
-    grep -qP '^127\.0\.0\.1\ttunnel\.internal$' "$SSHELF_ETC_HOSTS"
+    grep -qx "127.0.0.1"$'\t'"tunnel.internal" "$SSHELF_ETC_HOSTS"
 }
 
 # --- doctor ----------------------------------------------------------------
@@ -714,7 +715,7 @@ CFG
 @test "doctor reports problems without printing secrets, and changes nothing" {
     doctor_setup
     chmod 664 "$HOME/.ssh/config"
-    before=$(find "$HOME/.ssh" -printf '%m %p\n' | sort)
+    before=$(tree_modes "$HOME/.ssh")
     run "$MENU" doctor
     [ "$status" -eq 2 ]
     [[ "$output" == *"warn  ssh config ~/.ssh/config is 664; should be 600"* ]]
@@ -727,7 +728,7 @@ CFG
     [[ "$output" == *"warn  qa-shop is marked for the keyring but has no password"* ]]
     [[ "$output" == *"warn  ~/scripts/legacy.sh has a password written in it"* ]]
     [[ "$output" != *"hunter2"* ]]
-    [ "$before" = "$(find "$HOME/.ssh" -printf '%m %p\n' | sort)" ]
+    [ "$before" = "$(tree_modes "$HOME/.ssh")" ]
 }
 
 @test "doctor --fix repairs permissions only after asking" {
@@ -735,11 +736,11 @@ CFG
     chmod 664 "$HOME/.ssh/config"
     chmod 644 "$HOME/.ssh/keys/locked.pem"
     run bash -c "printf 'n\n' | '$MENU' doctor --fix"
-    [ "$(stat -c %a "$HOME/.ssh/config")" = "664" ]
+    [ "$(mode "$HOME/.ssh/config")" = "664" ]
     run bash -c "printf 'y\n' | '$MENU' doctor --fix"
     [[ "$output" == *"Fixed 2 permission(s)."* ]]
-    [ "$(stat -c %a "$HOME/.ssh/config")" = "600" ]
-    [ "$(stat -c %a "$HOME/.ssh/keys/locked.pem")" = "600" ]
+    [ "$(mode "$HOME/.ssh/config")" = "600" ]
+    [ "$(mode "$HOME/.ssh/keys/locked.pem")" = "600" ]
 }
 
 @test "doctor scans extra folders and spots pasted private keys" {
@@ -915,7 +916,7 @@ which_shell='if [ -n "$BASH_VERSION" ]; then echo "shell=bash"; else echo "shell
 
 @test "a #!/bin/sh script runs with sh, executable or not" {
     command -v sh >/dev/null || skip "no sh"
-    [ "$(readlink -f "$(command -v sh)")" != "$(readlink -f "$(command -v bash)")" ] || skip "sh is bash here"
+    [ "$(rpath "$(command -v sh)")" != "$(rpath "$(command -v bash)")" ] || skip "sh is bash here"
     printf '#!/bin/sh\n%s\n' "$which_shell" > "$HOME/scripts/posix.sh"
     run "$MENU" posix
     [ "$output" = "shell=other" ]
@@ -1142,4 +1143,91 @@ T
     [ "$output" = "bastion
 jump.example.test
 lab-01" ]
+}
+
+# --- macOS ---------------------------------------------------------------------
+# A fake uname makes sshelf take its macOS paths on any system.
+
+fake_macos() {
+    printf '#!/bin/sh\necho Darwin\n' > "$HOME/bin/uname"
+    chmod +x "$HOME/bin/uname"
+    unset SSHELF_KEYRING
+}
+
+@test "on macOS, install hints name brew packages" {
+    fake_macos
+    SSHELF_TMUX=no-such-tmux run "$MENU" -m lab-01
+    [[ "$output" == *"brew install tmux"* ]]
+    [[ "$output" != *"apt install"* ]]
+    run "$MENU" doctor
+    [[ "$output" != *"apt install"* ]]
+    [[ "$output" != *"secret-tool"* ]]
+}
+
+@test "on macOS, passwords go to the Keychain through stdin, never on the command line" {
+    fake_macos
+    fake_keyring_tools                     # for sshpass; secret-tool must stay unused
+    cat > "$HOME/bin/security" <<'SH'
+#!/bin/bash
+printf '%s\n' "$*" >> "$HOME/security.argv"
+case $1 in
+    -i) cat >> "$HOME/security.stdin" ;;
+    find-generic-password) [[ -s $HOME/security.stdin ]] && printf 'pw "with" \\ odd chars\n' || exit 44 ;;
+    delete-generic-password) : > "$HOME/security.stdin" ;;
+esac
+SH
+    chmod +x "$HOME/bin/security"
+    run bash -c "printf '%s\n%s\n' 'pw \"with\" \\ odd chars' 'pw \"with\" \\ odd chars' | '$MENU' pass -e lab-01"
+    [ "$status" -eq 0 ]
+    grep -qF -- '-w "pw \"with\" \\ odd chars"' "$HOME/security.stdin"
+    grep -qF -- '-a "lab-01"' "$HOME/security.stdin"
+    ! grep -q 'odd chars' "$HOME/security.argv"
+    [ ! -e "$HOME/.keyring/lab-01" ]
+    run "$MENU" pass -p lab-01
+    [ "$output" = 'pw "with" \ odd chars' ]
+    run "$MENU" pass -r lab-01
+    [ "$status" -eq 0 ]
+    grep -q '^delete-generic-password -s sshelf -a lab-01' "$HOME/security.argv"
+}
+
+@test "on macOS, the clipboard is pbcopy" {
+    fake_macos
+    fake_keyring_tools
+    export SSHELF_KEYRING=secret-tool
+    unset SSHELF_CLIPBOARD
+    printf 'pw-9' | "$HOME/bin/secret-tool" store service sshelf host lab-01
+    printf '#!/bin/sh\ncat > "$HOME/pbcopy.out"\n' > "$HOME/bin/pbcopy"
+    printf '#!/bin/sh\ncat "$HOME/pbcopy.out"\n' > "$HOME/bin/pbpaste"
+    chmod +x "$HOME/bin/pbcopy" "$HOME/bin/pbpaste"
+    SSHELF_CLIP_SECONDS=1 run "$MENU" pass lab-01
+    [ "$status" -eq 0 ]
+    [ "$(cat "$HOME/pbcopy.out")" = "pw-9" ]
+}
+
+@test "the real Keychain stores, finds and removes a password (macOS only)" {
+    [ "$(command uname -s)" = Darwin ] || skip "macOS only"
+    kc="$BATS_TEST_TMPDIR/sshelf-test.keychain-db"
+    security create-keychain -p test-pass "$kc"
+    security unlock-keychain -p test-pass "$kc"
+    export SSHELF_KEYRING=keychain SSHELF_KEYCHAIN="$kc"
+    fake_keyring_tools
+    tricky='p a"ss\word $HOME'
+    run bash -c "printf '%s\n%s\n' '$tricky' '$tricky' | '$MENU' pass -e lab-01"
+    [ "$status" -eq 0 ]
+    run "$MENU" pass -p lab-01
+    [ "$output" = "$tricky" ]
+    run "$MENU" doctor
+    [[ "$output" == *"lab-01 has a stored password"* ]]
+    run "$MENU" pass -r lab-01
+    run "$MENU" pass -p lab-01
+    [ "$status" -ne 0 ]
+    security delete-keychain "$kc"
+}
+
+@test "Tab completion also works in zsh through bashcompinit" {
+    command -v zsh >/dev/null || skip "zsh not installed"
+    run zsh -fc "autoload -Uz compinit && compinit -u -d '$BATS_TEST_TMPDIR/zcomp'; autoload -U +X bashcompinit && bashcompinit
+        source '$BATS_TEST_DIRNAME/../completions/sshelf.bash'
+        COMP_WORDS=('$MENU' pass ''); COMP_CWORD=2; _sshelf; print -r -- \"\${COMPREPLY[*]}\""
+    [ "$output" = "bastion jump.example.test lab-01" ]
 }

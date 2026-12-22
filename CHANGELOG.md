@@ -3,6 +3,23 @@
 All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- macOS support. The same script runs on Linux and macOS, and CI tests both:
+  - passwords go to the Keychain through stdin, never on a command line;
+  - the clipboard is `pbcopy`;
+  - install hints name Homebrew packages.
+- With zsh as the login shell, `install.sh` writes its block to `~/.zshrc`, and Tab completion
+  works in zsh through `bashcompinit`.
+- A clear message when run with Bash older than 4.
+
+### Changed
+- GNU-only commands (`realpath -m`, `stat -c`, `sed -i`, `base64 -w0`, `date -Is`, `diff --label`) are
+  replaced by portable equivalents.
+- `7zz` works when `7z` is missing.
+- `doctor` also lists tmux.
+
 ## [3.6.0] - 2026-12-22
 
 ### Added
