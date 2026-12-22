@@ -1,3 +1,4 @@
 # Never commit backups or key material
 *.gpg
 *.pem
+__pycache__/

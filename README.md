@@ -5,6 +5,8 @@
 Your SSH accesses on one shelf: a small Bash launcher that puts your shell scripts and your SSH
 hosts in one menu. Pick an entry and it runs the script or opens the SSH session.
 
+![sshelf demo: the type menu, a script asking for arguments, Tab completion, and three hosts in tmux with SYNC ON](docs/demo.svg)
+
 - Lists every `*.sh` under a scripts folder (`prod/web`, `qa/api`), and every concrete `Host` from
   `~/.ssh/config` and its `Include` files (`ssh/lab-01`).
 - Asks for the type first (accesses, then one type per folder), so long lists stay short. Accesses run
@@ -461,5 +463,14 @@ complete -F _sshelf my-name     # only if the command has another name
 shellcheck sshelf install.sh completions/sshelf.bash
 bats tests/
 ```
+
+The demo at the top is rendered from real runs against example hosts. To regenerate it (needs
+tmux):
+
+```bash
+python3 docs/make-demo.py
+```
+
+Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 CI runs both on every push.
