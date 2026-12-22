@@ -224,6 +224,7 @@ SH
 @test "zsh really loads the completion from the block" {
     command -v zsh >/dev/null || skip "zsh not installed"
     SHELL=/bin/zsh run "$INSTALL" -y
-    run zsh -c "source '$HOME/.zshrc'; print -r -- \"\${_comps[sshelf]}\""
-    [[ "$output" == *"_sshelf"* ]]
+    run zsh -c "source '$HOME/.zshrc'; print -r -- \"comps=\${_comps[sshelf]}\""
+    echo "zsh said: $output"           # shown by bats if the test fails
+    [[ "$output" == *"comps=_bash_complete"*"_sshelf"* ]]
 }
